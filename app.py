@@ -54,14 +54,18 @@ MAX_DAILY_TRADES = int(os.getenv("MAX_DAILY_TRADES", "35"))
 FED_MAX_DAILY_TRADES = int(os.getenv("FED_MAX_DAILY_TRADES", "15"))
 BASE_CONTRACTS = int(os.getenv("BASE_CONTRACTS", "1"))
 MAX_CONTRACTS = int(os.getenv("MAX_CONTRACTS", "6"))
-SCALE_IN_TRIGGER_PCT = float(os.getenv("SCALE_IN_TRIGGER_PCT", "0.22"))
+SCALE_IN_TRIGGER_PCT = float(os.getenv("SCALE_IN_TRIGGER_PCT", "0.26"))
 SCALE_IN_STEP_CONTRACTS = int(os.getenv("SCALE_IN_STEP_CONTRACTS", "1"))
 
-# فلتر التذبذب وملاحقة القمة
-MAX_CHOP_FOR_SCALE = float(os.getenv("MAX_CHOP_FOR_SCALE", "2.4"))
+# فلتر التذبذب وملاحقة القمة وحارس الخسائر المتتالية
+MAX_CHOP_FOR_ENTRY = float(os.getenv("MAX_CHOP_FOR_ENTRY", "2.8"))
+MAX_CHOP_FOR_SCALE = float(os.getenv("MAX_CHOP_FOR_SCALE", "2.2"))
 CHOP_HIGH_THRESHOLD = float(os.getenv("CHOP_HIGH_THRESHOLD", "2.6"))
-PEAK_TRAIL_START_PCT = float(os.getenv("PEAK_TRAIL_START_PCT", "0.18"))
-SL_COOLDOWN_CYCLES = int(os.getenv("SL_COOLDOWN_CYCLES", "3"))
+PEAK_TRAIL_START_PCT = float(os.getenv("PEAK_TRAIL_START_PCT", "0.22"))
+MIN_TRAIL_EXIT_NET_USD = float(os.getenv("MIN_TRAIL_EXIT_NET_USD", "45.0"))
+SL_COOLDOWN_CYCLES = int(os.getenv("SL_COOLDOWN_CYCLES", "4"))
+MAX_CONSECUTIVE_LOSSES = int(os.getenv("MAX_CONSECUTIVE_LOSSES", "3"))
+CONSECUTIVE_LOSS_COOLDOWN = int(os.getenv("CONSECUTIVE_LOSS_COOLDOWN", "12"))
 
 # مستويات الجلسة (اختيارية)
 def _opt_float(name):
@@ -149,6 +153,7 @@ def default_state():
         "daily_trades": 0,
         "daily_wins": 0,
         "daily_losses": 0,
+        "consecutive_losses": 0,
         "trade_history": [],
         "position": None,
         "last_spx": 5853.50,
@@ -202,6 +207,7 @@ def check_daily_rollover():
         state["daily_trades"] = 0
         state["daily_wins"] = 0
         state["daily_losses"] = 0
+        state["consecutive_losses"] = 0
         state["daily_guard_tripped"] = False
         state["cooldown_cycles"] = 0
         save_state()
@@ -286,7 +292,9 @@ def calc_chop_ratio(prices, window=10):
     seg = prices[-window:]
     path = sum(abs(seg[i] - seg[i - 1]) for i in range(1, len(seg)))
     net = abs(seg[-1] - seg[0])
-    return 9.9 if net == 0 else round(path / net, 2)
+    if net <= 0.05:
+        return 10.0
+    return round(min(10.0, path / net), 2)
 
 
 def passes_level_filters(spx, opt_type):
@@ -550,7 +558,10 @@ def trading_loop():
 
                     close_reason = None
                     if pos.get("trailing_active") and cur_opt <= pos.get("stop_price", 0.0):
-                        close_reason = f"TRAILING PEAK (Chop {chop})"
+                        # لا نغلق على ملاحقة القمة إذا كان الصافي هزيلاً والصفقة لم تنعكس بشدة بعد القمة
+                        drawdown_from_peak = (pos["peak_price"] - cur_opt) / max(0.01, pos["peak_price"])
+                        if net >= MIN_TRAIL_EXIT_NET_USD or drawdown_from_peak >= 0.25 or held_sec >= 300:
+                            close_reason = f"TRAILING PEAK (Chop {chop})"
                     elif pct <= -rp["hard_sl_pct"] and held_sec >= MIN_HOLD_SECONDS:
                         state["sl_breach_count"] = state.get("sl_breach_count", 0) + 1
                         if state["sl_breach_count"] >= rp["sl_confirm_bars"]:
@@ -566,11 +577,19 @@ def trading_loop():
                         state["daily_trades"] += 1
                         if net >= 0:
                             state["daily_wins"] += 1
+                            state["consecutive_losses"] = 0
                         else:
                             state["daily_losses"] += 1
+                            state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
 
                         if "HARD SL" in close_reason:
-                            state["cooldown_cycles"] = SL_COOLDOWN_CYCLES
+                            state["cooldown_cycles"] = max(state.get("cooldown_cycles", 0), SL_COOLDOWN_CYCLES)
+                        if state.get("consecutive_losses", 0) >= MAX_CONSECUTIVE_LOSSES:
+                            state["cooldown_cycles"] = max(state.get("cooldown_cycles", 0), CONSECUTIVE_LOSS_COOLDOWN)
+                            state["consecutive_losses"] = 0
+                            send_telegram_text(
+                                f"⏸️ تهدئة تلقائية ({CONSECUTIVE_LOSS_COOLDOWN} دورات) بعد {MAX_CONSECUTIVE_LOSSES} خسائر متتالية."
+                            )
 
                         state["trade_history"].append({
                             "date": state["daily_date"],
@@ -619,7 +638,8 @@ def trading_loop():
                         rsi_ok = (opt_type == "CALL" and rsi < RSI_OVERBOUGHT) or (opt_type == "PUT" and rsi > RSI_OVERSOLD)
 
                         if (
-                            diff >= 0.45
+                            chop <= MAX_CHOP_FOR_ENTRY
+                            and diff >= 0.45
                             and abs(ema9 - ema21) >= 0.35
                             and adx >= rp["min_adx"]
                             and rsi_ok
@@ -765,6 +785,7 @@ def telegram_polling_loop():
                         state["running"] = True
                         state["daily_guard_tripped"] = False
                         state["cooldown_cycles"] = 0
+                        state["consecutive_losses"] = 0
                         save_state()
                         send_telegram_text("▶️ تم تشغيل البوت وتصفير حارس اليوم والتهدئة.")
                     elif text in ("🛑 إيقاف الكل", "/stop"):
@@ -823,6 +844,7 @@ def status():
         "risk_profile": RISK_PROFILE,
         "daily_guard_tripped": state.get("daily_guard_tripped", False),
         "cooldown_cycles": state.get("cooldown_cycles", 0),
+        "consecutive_losses": state.get("consecutive_losses", 0),
         "simulation_mode": SIMULATION_MODE,
         "market_open": is_market_open(),
         "data_feed_status": state["data_feed_status"],
