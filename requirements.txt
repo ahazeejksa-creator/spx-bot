@@ -2,3 +2,6 @@ pandas
 requests
 flask
 numpy
+flask>=3.1.0
+requests>=2.32.0
+Pillow>=10.0.0
