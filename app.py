@@ -217,11 +217,13 @@ def send_telegram_text(text):
         return
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        requests.post(
+        r = requests.post(
             url,
             json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "reply_markup": get_keyboard()},
             timeout=10,
         )
+        if r.status_code != 200:
+            logger.error(f"Telegram sendMessage HTTP {r.status_code}: {r.text}")
     except Exception as e:
         logger.error(f"Telegram sendMessage error: {e}")
 
@@ -238,7 +240,9 @@ def send_telegram_photo(png_buf, caption):
             "caption": caption,
             "reply_markup": json.dumps(get_keyboard()),
         }
-        requests.post(url, data=data, files=files, timeout=15)
+        r = requests.post(url, data=data, files=files, timeout=15)
+        if r.status_code != 200:
+            logger.error(f"Telegram sendPhoto HTTP {r.status_code}: {r.text}")
     except Exception as e:
         logger.error(f"Telegram sendPhoto error: {e}")
 
@@ -459,7 +463,22 @@ def trading_loop():
 # ==========================================
 def telegram_polling_loop():
     if not TELEGRAM_BOT_TOKEN:
+        logger.warning("TELEGRAM_BOT_TOKEN is missing; polling disabled.")
         return
+
+    # حذف أي Webhook قديم حتى يعمل getUpdates بدون تعارض
+    try:
+        r = requests.get(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook",
+            params={"drop_pending_updates": False},
+            timeout=10,
+        )
+        logger.info(f"deleteWebhook response: {r.status_code} {r.text}")
+    except Exception as e:
+        logger.error(f"deleteWebhook error: {e}")
+
+    logger.info("Telegram polling started.")
+
     while True:
         try:
             url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
@@ -468,68 +487,84 @@ def telegram_polling_loop():
                 params={"offset": state.get("last_update_offset", 0) + 1, "timeout": 20},
                 timeout=25,
             )
-            if r.status_code == 200:
-                data = r.json()
-                for upd in data.get("result", []):
-                    upd_id = upd["update_id"]
-                    with state_lock:
-                        state["last_update_offset"] = upd_id
-                        msg = upd.get("message", {})
-                        text = (msg.get("text") or "").strip()
+            if r.status_code != 200:
+                logger.error(f"Telegram getUpdates HTTP {r.status_code}: {r.text}")
+                time.sleep(5)
+                continue
 
-                        if text in ("💰 الرصيد", "/balance"):
-                            sign = "+" if state["realized_pnl"] >= 0 else ""
-                            send_telegram_text(
-                                f"💰 الرصيد الحالي للحساب\n"
-                                f"رأس المال المبدئي: ${state['initial_capital']:,.2f}\n"
-                                f"الرصيد النقدي (Cash): ${state['cash']:,.2f}\n"
-                                f"الأرباح المحققة الكلية: {sign}${state['realized_pnl']:,.2f}\n"
-                                f"صافي اليوم ({state['daily_date']}): ${state['daily_pnl']:,.2f}"
-                            )
-                        elif text in ("📊 الأرباح/الخسائر", "/pnl"):
-                            pos = state["position"]
-                            unr_txt = "لا توجد صفقة مفتوحة"
-                            if pos:
-                                gross, net, _ = calc_unrealized_pnl(pos, pos["current_price"])
-                                unr_txt = f"قبل الخصم: ${gross:+.2f} | صافي بعد العمولة/الانزلاق: ${net:+.2f}"
-                            send_telegram_text(
-                                f"📊 الأرباح والخسائر (PnL)\n"
-                                f"المحققة الكلية: ${state['realized_pnl']:+,.2f}\n"
-                                f"العائمة الآن: {unr_txt}"
-                            )
-                        elif text in ("📈 الحالة", "/status"):
-                            mkt = "مفتوح ✅" if is_market_open() else "مغلق 🌙"
-                            run = "نشط 🟢" if state["running"] else "متوقف 🔴"
-                            pos = state["position"]
-                            pos_txt = "لا توجد صفقة مفتوحة"
-                            if pos:
-                                gross, net, _ = calc_unrealized_pnl(pos, pos["current_price"])
-                                pos_txt = (
-                                    f"{pos['type']} {pos['strike']} (x{pos['qty']}) | "
-                                    f"الدخول: ${pos['entry_price']:.2f} | الحالي: ${pos['current_price']:.2f}\n"
-                                    f"الربح الخام: ${gross:+.2f} | الصافي التقديري: ${net:+.2f}"
-                                )
-                            send_telegram_text(
-                                f"📈 حالة البوت\n"
-                                f"الحالة: {run} | السوق: {mkt}\n"
-                                f"SPX: {state['last_spx']:.2f}\n"
-                                f"مصدر السعر: {state['data_feed_status']}\n"
-                                f"صفقات اليوم: {state['daily_trades']} (صافي: ${state['daily_pnl']:+.2f})\n"
-                                f"العقد: {pos_txt}"
-                            )
-                        elif text in ("🌙 ملخص اليوم", "/eod"):
-                            send_eod_report()
-                        elif text in ("▶️ تشغيل", "/start"):
-                            state["running"] = True
-                            save_state()
-                            send_telegram_text("▶️ تم تشغيل البوت بنجاح.")
-                        elif text in ("🛑 إيقاف الكل", "/stop"):
-                            state["running"] = False
-                            save_state()
-                            send_telegram_text("🛑 تم إيقاف فتح الصفقات الجديدة.")
+            data = r.json()
+            if not data.get("ok", False):
+                logger.error(f"Telegram getUpdates not ok: {data}")
+                time.sleep(5)
+                continue
+
+            for upd in data.get("result", []):
+                upd_id = upd["update_id"]
+                with state_lock:
+                    state["last_update_offset"] = upd_id
+                    msg = upd.get("message") or upd.get("edited_message") or {}
+                    chat_id = str(msg.get("chat", {}).get("id", ""))
+                    text = (msg.get("text") or "").strip()
+
+                    if TELEGRAM_CHAT_ID and chat_id and chat_id != TELEGRAM_CHAT_ID:
+                        logger.warning(f"Ignored message from unauthorized chat_id={chat_id}")
                         save_state()
+                        continue
+
+                    if text in ("💰 الرصيد", "/balance"):
+                        sign = "+" if state["realized_pnl"] >= 0 else ""
+                        send_telegram_text(
+                            f"💰 الرصيد الحالي للحساب\n"
+                            f"رأس المال المبدئي: ${state['initial_capital']:,.2f}\n"
+                            f"الرصيد النقدي (Cash): ${state['cash']:,.2f}\n"
+                            f"الأرباح المحققة الكلية: {sign}${state['realized_pnl']:,.2f}\n"
+                            f"صافي اليوم ({state['daily_date']}): ${state['daily_pnl']:,.2f}"
+                        )
+                    elif text in ("📊 الأرباح/الخسائر", "/pnl"):
+                        pos = state["position"]
+                        unr_txt = "لا توجد صفقة مفتوحة"
+                        if pos:
+                            gross, net, _ = calc_unrealized_pnl(pos, pos["current_price"])
+                            unr_txt = f"قبل الخصم: ${gross:+.2f} | صافي بعد العمولة/الانزلاق: ${net:+.2f}"
+                        send_telegram_text(
+                            f"📊 الأرباح والخسائر (PnL)\n"
+                            f"المحققة الكلية: ${state['realized_pnl']:+,.2f}\n"
+                            f"العائمة الآن: {unr_txt}"
+                        )
+                    elif text in ("📈 الحالة", "/status"):
+                        mkt = "مفتوح ✅" if is_market_open() else "مغلق 🌙"
+                        run = "نشط 🟢" if state["running"] else "متوقف 🔴"
+                        pos = state["position"]
+                        pos_txt = "لا توجد صفقة مفتوحة"
+                        if pos:
+                            gross, net, _ = calc_unrealized_pnl(pos, pos["current_price"])
+                            pos_txt = (
+                                f"{pos['type']} {pos['strike']} (x{pos['qty']}) | "
+                                f"الدخول: ${pos['entry_price']:.2f} | الحالي: ${pos['current_price']:.2f}\n"
+                                f"الربح الخام: ${gross:+.2f} | الصافي التقديري: ${net:+.2f}"
+                            )
+                        send_telegram_text(
+                            f"📈 حالة البوت\n"
+                            f"الحالة: {run} | السوق: {mkt}\n"
+                            f"SPX: {state['last_spx']:.2f}\n"
+                            f"مصدر السعر: {state['data_feed_status']}\n"
+                            f"صفقات اليوم: {state['daily_trades']} (صافي: ${state['daily_pnl']:+.2f})\n"
+                            f"العقد: {pos_txt}"
+                        )
+                    elif text in ("🌙 ملخص اليوم", "/eod"):
+                        send_eod_report()
+                    elif text in ("▶️ تشغيل", "/start"):
+                        state["running"] = True
+                        save_state()
+                        send_telegram_text("▶️ تم تشغيل البوت بنجاح.")
+                    elif text in ("🛑 إيقاف الكل", "/stop"):
+                        state["running"] = False
+                        save_state()
+                        send_telegram_text("🛑 تم إيقاف فتح الصفقات الجديدة.")
+                    save_state()
         except Exception as e:
             logger.error(f"Telegram polling error: {e}")
+            time.sleep(3)
         time.sleep(2)
 
 
