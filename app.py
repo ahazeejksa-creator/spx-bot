@@ -2,10 +2,10 @@ import os
 import io
 import json
 import time
-import math
+import random
 import threading
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import requests
@@ -71,7 +71,7 @@ def default_state():
         "daily_wins": 0,
         "daily_losses": 0,
         "trade_history": [],
-        "position": None,  # العقد المفتوح حالياً
+        "position": None,
         "last_spx": 5853.50,
         "prices": [],
         "sl_breach_count": 0,
@@ -114,7 +114,6 @@ state = load_state()
 def check_daily_rollover():
     today_ny = datetime.now(NY_TZ).strftime("%Y-%m-%d")
     if state.get("daily_date") != today_ny:
-        # إرسال ملخص اليوم السابق إذا كان فيه صفقات
         if state.get("daily_trades", 0) > 0 and state.get("last_eod_sent") != state.get("daily_date"):
             send_eod_report(report_date=state.get("daily_date"))
         state["daily_date"] = today_ny
@@ -131,7 +130,7 @@ def check_daily_rollover():
 # ==========================================
 def is_market_open():
     now_ny = datetime.now(NY_TZ)
-    if now_ny.weekday() >= 5:  # السبت أو الأحد
+    if now_ny.weekday() >= 5:
         return False
     mins = now_ny.hour * 60 + now_ny.minute
     return (9 * 60 + 30) <= mins < (16 * 60)
@@ -152,7 +151,7 @@ def can_trade_now():
 # ==========================================
 def generate_trade_card(action, option_type, strike, qty, entry_price, current_price, spx_price, net_pnl, comm, note=""):
     w, h = 900, 520
-    bg = (15, 23, 42)         # كحلي داكن احترافي
+    bg = (15, 23, 42)
     card_bg = (30, 41, 59)
     accent = (16, 185, 129) if net_pnl >= 0 else (239, 68, 68)
     if action == "BUY":
@@ -161,7 +160,6 @@ def generate_trade_card(action, option_type, strike, qty, entry_price, current_p
     img = Image.new("RGB", (w, h), bg)
     draw = ImageDraw.Draw(img)
 
-    # إطار البطاقة
     draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=24, fill=card_bg, outline=accent, width=4)
 
     try:
@@ -185,7 +183,7 @@ def generate_trade_card(action, option_type, strike, qty, entry_price, current_p
     draw.text((55, 320), f"Commission:    ${comm:.2f}", fill=(148, 163, 184), font=font_md)
 
     pnl_sign = "+" if net_pnl >= 0 else ""
-    draw.text((480, 210), f"Net PnL", fill=(148, 163, 184), font=font_md)
+    draw.text((480, 210), "Net PnL", fill=(148, 163, 184), font=font_md)
     draw.text((480, 250), f"{pnl_sign}${net_pnl:.2f}", fill=accent, font=font_lg)
 
     draw.line([(55, 390), (w - 55, 390)], fill=(71, 85, 105), width=2)
@@ -276,7 +274,6 @@ def send_eod_report(report_date=None):
 # جلب سعر SPX (دراية/IBKR Gateway أو محاكاة مقيّدة)
 # ==========================================
 def fetch_spx_price():
-    # محاولة الاتصال ببوابة دراية إن وُجد رابط عام صالح
     if DATA_SOURCE == "derayah" and DERAYAH_GATEWAY_URL and "localhost" not in DERAYAH_GATEWAY_URL:
         try:
             url = f"{DERAYAH_GATEWAY_URL}/iserver/marketdata/snapshot"
@@ -302,11 +299,8 @@ def fetch_spx_price():
         state["gateway_ok"] = False
         state["data_feed_status"] = "no_feed_configured"
 
-    # في وضع المحاكاة: حركة واقعية مقيّدة بدون قفزات خيالية
-    import random
     step = random.uniform(-MOCK_MAX_STEP_POINTS, MOCK_MAX_STEP_POINTS)
-    new_price = round(max(1000.0, state["last_spx"] + step), 2)
-    return new_price
+    return round(max(1000.0, state["last_spx"] + step), 2)
 
 
 def calc_ema(values, period):
@@ -345,22 +339,19 @@ def trading_loop():
 
                 pos = state["position"]
 
-                # 1) إدارة صفقة مفتوحة
                 if pos is not None:
                     delta_spx = spx - pos["entry_spx"]
                     if pos["type"] == "PUT":
                         delta_spx = -delta_spx
-                    # تسعير خيار تقريبي في المحاكاة
                     cur_opt = round(max(0.10, pos["entry_price"] + delta_spx * 0.45), 2)
                     pos["current_price"] = cur_opt
                     if cur_opt > pos.get("peak_price", cur_opt):
                         pos["peak_price"] = cur_opt
 
-                    gross, net, round_comm = calc_unrealized_pnl(pos, cur_opt)
+                    _, net, round_comm = calc_unrealized_pnl(pos, cur_opt)
                     pct = (cur_opt - pos["entry_price"]) / pos["entry_price"]
                     held_sec = time.time() - pos["entry_ts"]
 
-                    # تفعيل الوقف المتحرك عند الوصول للهدف الأولي
                     if pct >= FAST_TP_PCT:
                         pos["trailing_active"] = True
                         new_stop = round(pos["peak_price"] * (1.0 - TRAIL_STEP_PCT), 2)
@@ -418,14 +409,12 @@ def trading_loop():
                         state["sl_breach_count"] = 0
                         save_state()
 
-                # 2) البحث عن فرصة دخول جديدة (فقط داخل أوقات السوق المسموحة)
                 elif can_trade_now() and len(state["prices"]) >= 25:
                     ema9 = calc_ema(state["prices"], 9)
                     ema21 = calc_ema(state["prices"], 21)
                     prev_spx = state["prices"][-2]
                     diff = abs(spx - prev_spx)
 
-                    # شرط زخم بسيط وواقعي + تجنب التذبذب الميت
                     if diff >= 0.45 and abs(ema9 - ema21) >= 0.35:
                         opt_type = "CALL" if ema9 > ema21 else "PUT"
                         strike = int(round(spx))
@@ -501,7 +490,7 @@ def telegram_polling_loop():
                             pos = state["position"]
                             unr_txt = "لا توجد صفقة مفتوحة"
                             if pos:
-                                gross, net, comm = calc_unrealized_pnl(pos, pos["current_price"])
+                                gross, net, _ = calc_unrealized_pnl(pos, pos["current_price"])
                                 unr_txt = f"قبل الخصم: ${gross:+.2f} | صافي بعد العمولة/الانزلاق: ${net:+.2f}"
                             send_telegram_text(
                                 f"📊 الأرباح والخسائر (PnL)\n"
@@ -547,6 +536,17 @@ def telegram_polling_loop():
 # ==========================================
 # نقاط نهاية الويب (Render Health & Status)
 # ==========================================
+@app.route("/")
+def index():
+    return jsonify({
+        "service": "Iris Ultra Sniper Bot",
+        "ok": True,
+        "running": state["running"],
+        "market_open": is_market_open(),
+        "endpoints": ["/", "/health", "/status"],
+    })
+
+
 @app.route("/health")
 def health():
     return jsonify({"ok": True, "running": state["running"], "market_open": is_market_open()})
