@@ -36,7 +36,7 @@ KEEP_ALIVE_INTERVAL_SEC = int(os.getenv("KEEP_ALIVE_INTERVAL_SEC", "600"))
 ENFORCE_MARKET_HOURS = os.getenv("ENFORCE_MARKET_HOURS", "true").lower() == "true"
 ALLOW_SIM_AFTER_HOURS = os.getenv("ALLOW_SIM_AFTER_HOURS", "false").lower() == "true"
 
-# مسار حفظ الحالة الدائم
+# مسار حفظ الحالة الدائم (يفضّل ربط Render Disk على /data)
 STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
 
 # إعدادات رأس المال والمخاطر
@@ -47,9 +47,17 @@ MOCK_MAX_STEP_POINTS = float(os.getenv("MOCK_MAX_STEP_POINTS", "1.8"))
 
 # نمط إدارة المخاطرة: normal | trend | fed_day
 RISK_PROFILE = os.getenv("RISK_PROFILE", "normal").lower()
-MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "3000.0"))  # سقف خسارة يومي لحماية الحساب
+MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "3000.0"))
 
-# مستويات الجلسة (اختيارية لتقريب منهجية المحلل)
+# سقف الصفقات اليومي والتوسع بالعقود (Pyramiding)
+MAX_DAILY_TRADES = int(os.getenv("MAX_DAILY_TRADES", "35"))
+FED_MAX_DAILY_TRADES = int(os.getenv("FED_MAX_DAILY_TRADES", "15"))
+BASE_CONTRACTS = int(os.getenv("BASE_CONTRACTS", "1"))
+MAX_CONTRACTS = int(os.getenv("MAX_CONTRACTS", "6"))
+SCALE_IN_TRIGGER_PCT = float(os.getenv("SCALE_IN_TRIGGER_PCT", "0.22"))
+SCALE_IN_STEP_CONTRACTS = int(os.getenv("SCALE_IN_STEP_CONTRACTS", "1"))
+
+# مستويات الجلسة (اختيارية)
 def _opt_float(name):
     val = os.getenv(name, "").strip()
     if not val:
@@ -71,7 +79,7 @@ RSI_OVERSOLD = float(os.getenv("RSI_OVERSOLD", "28.0"))
 ADX_PERIOD = int(os.getenv("ADX_PERIOD", "14"))
 MIN_ADX = float(os.getenv("MIN_ADX", "22.0"))
 
-# معاملات افتراضية قبل تطبيق النمط
+# معاملات الوقف والربح قبل تطبيق النمط
 BASE_HARD_SL_PCT = float(os.getenv("HARD_SL_PCT", "0.28"))
 BASE_SL_CONFIRM_BARS = int(os.getenv("SL_CONFIRM_BARS", "2"))
 BASE_FAST_TP_PCT = float(os.getenv("FAST_TP_PCT", "0.35"))
@@ -87,6 +95,8 @@ def get_risk_params():
             "fast_tp_pct": 0.40,
             "trail_step_pct": 0.18,
             "min_adx": min(MIN_ADX, 18.0),
+            "max_daily_trades": FED_MAX_DAILY_TRADES,
+            "max_contracts": min(MAX_CONTRACTS, 4),
         }
     if RISK_PROFILE == "trend":
         return {
@@ -95,6 +105,8 @@ def get_risk_params():
             "fast_tp_pct": 0.30,
             "trail_step_pct": 0.10,
             "min_adx": max(MIN_ADX, 25.0),
+            "max_daily_trades": max(MAX_DAILY_TRADES, 40),
+            "max_contracts": MAX_CONTRACTS,
         }
     return {
         "hard_sl_pct": BASE_HARD_SL_PCT,
@@ -102,6 +114,8 @@ def get_risk_params():
         "fast_tp_pct": BASE_FAST_TP_PCT,
         "trail_step_pct": BASE_TRAIL_STEP_PCT,
         "min_adx": MIN_ADX,
+        "max_daily_trades": MAX_DAILY_TRADES,
+        "max_contracts": MAX_CONTRACTS,
     }
 
 
@@ -197,6 +211,7 @@ def is_market_open():
 
 
 def can_trade_now():
+    rp = get_risk_params()
     if not state.get("running", False):
         return False
     if state.get("daily_guard_tripped", False):
@@ -205,6 +220,8 @@ def can_trade_now():
         state["daily_guard_tripped"] = True
         save_state()
         send_telegram_text(f"🛡️ تم تفعيل حارس الخسارة اليومي عند {state['daily_pnl']:,.2f}$ — إيقاف فتح صفقات جديدة.")
+        return False
+    if state.get("daily_trades", 0) >= rp["max_daily_trades"]:
         return False
     if ENFORCE_MARKET_HOURS and not is_market_open():
         if SIMULATION_MODE and ALLOW_SIM_AFTER_HOURS:
@@ -243,7 +260,6 @@ def calc_rsi(values, period=14):
 
 
 def calc_adx_proxy(values, period=14):
-    # تقريب سريع لقوة الاتجاه من سلسلة الأسعار عند غياب OHLC كامل
     if len(values) < period + 2:
         return 0.0
     moves = [abs(values[i] - values[i - 1]) for i in range(1, len(values))]
@@ -376,6 +392,7 @@ def send_telegram_photo(png_buf, caption):
 
 
 def send_eod_report(report_date=None):
+    rp = get_risk_params()
     if report_date is None:
         report_date = state.get("daily_date", datetime.now(NY_TZ).strftime("%Y-%m-%d"))
     trades = state.get("daily_trades", 0)
@@ -389,7 +406,7 @@ def send_eod_report(report_date=None):
     msg = (
         f"🌙 ملخص اليوم ({report_date})\n"
         f"━━━━━━━━━━━━━━\n"
-        f"📌 صفقات اليوم: {trades} (ربح: {wins} | خسارة: {losses})\n"
+        f"📌 صفقات اليوم: {trades}/{rp['max_daily_trades']} (ربح: {wins} | خسارة: {losses})\n"
         f"🎯 نسبة النجاح: {win_rate:.1f}%\n"
         f"💵 صافي اليوم: {sign}${dpnl:,.2f}\n"
         f"🧾 العمولات: ${comm:,.2f}\n"
@@ -446,12 +463,12 @@ def calc_unrealized_pnl(pos, current_opt_price):
 
 
 # ==========================================
-# حلقة التداول الرئيسية (Sniper Loop)
+# حلقة التداول الرئيسية (Sniper + Pyramiding)
 # ==========================================
 def trading_loop():
-    rp = get_risk_params()
     while True:
         try:
+            rp = get_risk_params()
             with state_lock:
                 check_daily_rollover()
                 spx = fetch_spx_price()
@@ -474,6 +491,33 @@ def trading_loop():
                     _, net, round_comm = calc_unrealized_pnl(pos, cur_opt)
                     pct = (cur_opt - pos["entry_price"]) / pos["entry_price"]
                     held_sec = time.time() - pos["entry_ts"]
+
+                    # التوسع التدريجي مع الاتجاه (Pyramiding)
+                    scale_step = pos.get("scale_step", 1)
+                    max_qty = rp["max_contracts"]
+                    if (
+                        pos["qty"] < max_qty
+                        and pct >= SCALE_IN_TRIGGER_PCT * scale_step
+                        and not state.get("daily_guard_tripped", False)
+                    ):
+                        add_qty = min(SCALE_IN_STEP_CONTRACTS, max_qty - pos["qty"])
+                        if add_qty > 0:
+                            old_qty = pos["qty"]
+                            new_qty = old_qty + add_qty
+                            pos["entry_price"] = round(
+                                ((pos["entry_price"] * old_qty) + (cur_opt * add_qty)) / new_qty, 2
+                            )
+                            pos["qty"] = new_qty
+                            pos["scale_step"] = scale_step + 1
+                            pos["entry_spx"] = spx
+                            pos["peak_price"] = max(pos.get("peak_price", cur_opt), cur_opt)
+                            pos["stop_price"] = max(pos.get("stop_price", 0.0), round(pos["entry_price"] * 0.92, 2))
+                            pos["trailing_active"] = True
+                            save_state()
+                            send_telegram_text(
+                                f"➕ تعزيز العقد ({pos['type']} {pos['strike']})\n"
+                                f"الكمية: {old_qty} → {new_qty} | متوسط الدخول: ${pos['entry_price']:.2f}"
+                            )
 
                     if pct >= rp["fast_tp_pct"]:
                         pos["trailing_active"] = True
@@ -506,6 +550,7 @@ def trading_loop():
                             "date": state["daily_date"],
                             "type": pos["type"],
                             "strike": pos["strike"],
+                            "qty": pos["qty"],
                             "entry": pos["entry_price"],
                             "exit": cur_opt,
                             "net_pnl": net,
@@ -522,7 +567,7 @@ def trading_loop():
                         )
                         sign = "+" if net >= 0 else ""
                         caption = (
-                            f"🔔 SELL {pos['type']} ({pos['strike']}) | {close_reason}\n"
+                            f"🔔 SELL {pos['type']} ({pos['strike']}) x{pos['qty']} | {close_reason}\n"
                             f"Entry: ${pos['entry_price']:.2f} → Exit: ${cur_opt:.2f}\n"
                             f"Net PnL: {sign}${net:.2f} | Comm: ${round_comm:.2f}\n"
                             f"Cash: ${state['cash']:,.2f}"
@@ -552,11 +597,12 @@ def trading_loop():
                     ):
                         strike = int(round(spx))
                         entry_price = 2.40
-                        qty = 1
+                        qty = max(1, min(BASE_CONTRACTS, rp["max_contracts"]))
                         state["position"] = {
                             "type": opt_type,
                             "strike": strike,
                             "qty": qty,
+                            "scale_step": 1,
                             "entry_price": entry_price,
                             "current_price": entry_price,
                             "peak_price": entry_price,
@@ -570,14 +616,14 @@ def trading_loop():
 
                         card = generate_trade_card(
                             "BUY", opt_type, strike, qty,
-                            entry_price, entry_price, spx, 0.0, COMMISSION_PER_SIDE,
+                            entry_price, entry_price, spx, 0.0, COMMISSION_PER_SIDE * qty,
                             note=f"{RISK_PROFILE} | RSI {rsi} | ADX {adx}",
                         )
                         mode_txt = "محاكاة" if SIMULATION_MODE else "حقيقي"
                         caption = (
                             f"🚀 SPX {opt_type} BUY ({mode_txt} - {RISK_PROFILE})\n"
-                            f"العقد: {opt_type} {strike} | RSI: {rsi} | ADX: {adx}\n"
-                            f"سعر الدخول: ${entry_price:.2f} | SPX: {spx:.2f}"
+                            f"العقد: {opt_type} {strike} | الكمية: {qty} (حد التوسع {rp['max_contracts']})\n"
+                            f"RSI: {rsi} | ADX: {adx} | SPX: {spx:.2f}"
                         )
                         send_telegram_photo(card, caption)
 
@@ -660,6 +706,7 @@ def telegram_polling_loop():
                             f"العائمة الآن: {unr_txt}"
                         )
                     elif text in ("📈 الحالة", "/status"):
+                        rp = get_risk_params()
                         mkt = "مفتوح ✅" if is_market_open() else "مغلق 🌙"
                         run = "نشط 🟢" if state["running"] else "متوقف 🔴"
                         guard = "مفعّل 🛡️" if state.get("daily_guard_tripped") else "آمن"
@@ -678,7 +725,7 @@ def telegram_polling_loop():
                             f"النمط: {RISK_PROFILE} | حارس اليوم: {guard}\n"
                             f"SPX: {state['last_spx']:.2f}\n"
                             f"مصدر السعر: {state['data_feed_status']}\n"
-                            f"صفقات اليوم: {state['daily_trades']} (صافي: ${state['daily_pnl']:+.2f})\n"
+                            f"صفقات اليوم: {state['daily_trades']}/{rp['max_daily_trades']} (صافي: ${state['daily_pnl']:+.2f})\n"
                             f"العقد: {pos_txt}"
                         )
                     elif text in ("🌙 ملخص اليوم", "/eod"):
@@ -738,6 +785,7 @@ def health():
 
 @app.route("/status")
 def status():
+    rp = get_risk_params()
     return jsonify({
         "running": state["running"],
         "risk_profile": RISK_PROFILE,
@@ -750,6 +798,7 @@ def status():
         "daily_date": state["daily_date"],
         "daily_pnl": state["daily_pnl"],
         "daily_trades": state["daily_trades"],
+        "max_daily_trades": rp["max_daily_trades"],
         "has_open_position": state["position"] is not None,
     })
 
