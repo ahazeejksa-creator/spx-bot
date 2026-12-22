@@ -27,6 +27,11 @@ DERAYAH_GATEWAY_URL = os.getenv("DERAYAH_GATEWAY_URL", "").rstrip("/")
 DERAYAH_VERIFY_SSL = os.getenv("DERAYAH_VERIFY_SSL", "false").lower() == "true"
 SPX_CONID = os.getenv("SPX_CONID", "416904")
 
+# منع الخمول (اختياري؛ الأفضل دمجه مع UptimeRobot كل 5 دقائق)
+KEEP_ALIVE_ENABLED = os.getenv("KEEP_ALIVE_ENABLED", "true").lower() == "true"
+SELF_PING_URL = (os.getenv("SELF_PING_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
+KEEP_ALIVE_INTERVAL_SEC = int(os.getenv("KEEP_ALIVE_INTERVAL_SEC", "600"))
+
 # حارس أوقات السوق (9:30 - 16:00 بتوقيت نيويورك)
 ENFORCE_MARKET_HOURS = os.getenv("ENFORCE_MARKET_HOURS", "true").lower() == "true"
 ALLOW_SIM_AFTER_HOURS = os.getenv("ALLOW_SIM_AFTER_HOURS", "false").lower() == "true"
@@ -466,7 +471,6 @@ def telegram_polling_loop():
         logger.warning("TELEGRAM_BOT_TOKEN is missing; polling disabled.")
         return
 
-    # حذف أي Webhook قديم حتى يعمل getUpdates بدون تعارض
     try:
         r = requests.get(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook",
@@ -569,6 +573,23 @@ def telegram_polling_loop():
 
 
 # ==========================================
+# إبقاء الخدمة مستيقظة (Keep-Alive Loop)
+# ==========================================
+def keep_alive_loop():
+    if not KEEP_ALIVE_ENABLED or not SELF_PING_URL:
+        return
+    ping_url = f"{SELF_PING_URL}/health"
+    time.sleep(30)
+    while True:
+        try:
+            r = requests.get(ping_url, timeout=10)
+            logger.debug(f"Keep-alive ping {ping_url} -> {r.status_code}")
+        except Exception as e:
+            logger.warning(f"Keep-alive ping failed: {e}")
+        time.sleep(max(60, KEEP_ALIVE_INTERVAL_SEC))
+
+
+# ==========================================
 # نقاط نهاية الويب (Render Health & Status)
 # ==========================================
 @app.route("/")
@@ -606,6 +627,7 @@ def status():
 # تشغيل الخيوط في الخلفية
 threading.Thread(target=trading_loop, daemon=True).start()
 threading.Thread(target=telegram_polling_loop, daemon=True).start()
+threading.Thread(target=keep_alive_loop, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
