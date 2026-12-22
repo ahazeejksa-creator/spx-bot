@@ -46,7 +46,7 @@ SLIPPAGE_USD = float(os.getenv("SLIPPAGE_USD", "0.06"))
 MOCK_MAX_STEP_POINTS = float(os.getenv("MOCK_MAX_STEP_POINTS", "1.8"))
 
 # نمط إدارة المخاطرة: normal | trend | fed_day
-RISK_PROFILE = os.getenv("RISK_PROFILE", "normal").lower()
+RISK_PROFILE = os.getenv("RISK_PROFILE", "trend").lower()
 MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "3000.0"))
 
 # سقف الصفقات اليومي والتوسع بالعقود (Pyramiding)
@@ -56,6 +56,12 @@ BASE_CONTRACTS = int(os.getenv("BASE_CONTRACTS", "1"))
 MAX_CONTRACTS = int(os.getenv("MAX_CONTRACTS", "6"))
 SCALE_IN_TRIGGER_PCT = float(os.getenv("SCALE_IN_TRIGGER_PCT", "0.22"))
 SCALE_IN_STEP_CONTRACTS = int(os.getenv("SCALE_IN_STEP_CONTRACTS", "1"))
+
+# فلتر التذبذب وملاحقة القمة
+MAX_CHOP_FOR_SCALE = float(os.getenv("MAX_CHOP_FOR_SCALE", "2.4"))
+CHOP_HIGH_THRESHOLD = float(os.getenv("CHOP_HIGH_THRESHOLD", "2.6"))
+PEAK_TRAIL_START_PCT = float(os.getenv("PEAK_TRAIL_START_PCT", "0.18"))
+SL_COOLDOWN_CYCLES = int(os.getenv("SL_COOLDOWN_CYCLES", "3"))
 
 # مستويات الجلسة (اختيارية)
 def _opt_float(name):
@@ -148,6 +154,7 @@ def default_state():
         "last_spx": 5853.50,
         "prices": [],
         "sl_breach_count": 0,
+        "cooldown_cycles": 0,
         "last_eod_sent": "",
         "data_feed_status": "no_feed_configured",
         "gateway_ok": False,
@@ -196,6 +203,7 @@ def check_daily_rollover():
         state["daily_wins"] = 0
         state["daily_losses"] = 0
         state["daily_guard_tripped"] = False
+        state["cooldown_cycles"] = 0
         save_state()
 
 
@@ -231,7 +239,7 @@ def can_trade_now():
 
 
 # ==========================================
-# المؤشرات والفلاتر (EMA, RSI, ADX, Levels)
+# المؤشرات والفلاتر (EMA, RSI, ADX, Chop, Levels)
 # ==========================================
 def calc_ema(values, period):
     if len(values) < period:
@@ -270,6 +278,15 @@ def calc_adx_proxy(values, period=14):
         return 0.0
     efficiency = min(1.0, net_move / (avg_move * period))
     return round(efficiency * 100.0, 2)
+
+
+def calc_chop_ratio(prices, window=10):
+    if len(prices) < window + 1:
+        return 1.0
+    seg = prices[-window:]
+    path = sum(abs(seg[i] - seg[i - 1]) for i in range(1, len(seg)))
+    net = abs(seg[-1] - seg[0])
+    return 9.9 if net == 0 else round(path / net, 2)
 
 
 def passes_level_filters(spx, opt_type):
@@ -463,7 +480,7 @@ def calc_unrealized_pnl(pos, current_opt_price):
 
 
 # ==========================================
-# حلقة التداول الرئيسية (Sniper + Pyramiding)
+# حلقة التداول الرئيسية (ملاحقة القمة + فلتر التذبذب + Pyramiding)
 # ==========================================
 def trading_loop():
     while True:
@@ -477,6 +494,7 @@ def trading_loop():
                 if len(state["prices"]) > 120:
                     state["prices"] = state["prices"][-120:]
 
+                chop = calc_chop_ratio(state["prices"], window=10)
                 pos = state["position"]
 
                 if pos is not None:
@@ -485,18 +503,28 @@ def trading_loop():
                         delta_spx = -delta_spx
                     cur_opt = round(max(0.10, pos["entry_price"] + delta_spx * 0.45), 2)
                     pos["current_price"] = cur_opt
-                    if cur_opt > pos.get("peak_price", cur_opt):
-                        pos["peak_price"] = cur_opt
+                    pos["peak_price"] = max(pos.get("peak_price", cur_opt), cur_opt)
 
                     _, net, round_comm = calc_unrealized_pnl(pos, cur_opt)
                     pct = (cur_opt - pos["entry_price"]) / pos["entry_price"]
+                    peak_gain_pct = (pos["peak_price"] - pos["entry_price"]) / pos["entry_price"]
                     held_sec = time.time() - pos["entry_ts"]
 
-                    # التوسع التدريجي مع الاتجاه (Pyramiding)
+                    # 1) ملاحقة القمة الديناميكية (تضيق تدريجياً وتراعي التذبذب)
+                    if peak_gain_pct >= PEAK_TRAIL_START_PCT:
+                        pos["trailing_active"] = True
+                        dynamic_gap = 0.22 if peak_gain_pct < 0.45 else (0.14 if peak_gain_pct < 0.80 else 0.09)
+                        if chop > CHOP_HIGH_THRESHOLD:
+                            dynamic_gap = min(0.32, dynamic_gap * 1.35)
+                        new_stop = round(pos["peak_price"] * (1.0 - dynamic_gap), 2)
+                        pos["stop_price"] = max(pos.get("stop_price", 0.0), new_stop)
+
+                    # 2) التعزيز التدريجي مع الاتجاه (Pyramiding) فقط إذا التذبذب مضبوط
                     scale_step = pos.get("scale_step", 1)
                     max_qty = rp["max_contracts"]
                     if (
                         pos["qty"] < max_qty
+                        and chop <= MAX_CHOP_FOR_SCALE
                         and pct >= SCALE_IN_TRIGGER_PCT * scale_step
                         and not state.get("daily_guard_tripped", False)
                     ):
@@ -511,23 +539,18 @@ def trading_loop():
                             pos["scale_step"] = scale_step + 1
                             pos["entry_spx"] = spx
                             pos["peak_price"] = max(pos.get("peak_price", cur_opt), cur_opt)
-                            pos["stop_price"] = max(pos.get("stop_price", 0.0), round(pos["entry_price"] * 0.92, 2))
+                            pos["stop_price"] = max(pos.get("stop_price", 0.0), round(pos["entry_price"] * 0.96, 2))
                             pos["trailing_active"] = True
                             save_state()
                             send_telegram_text(
-                                f"➕ تعزيز العقد ({pos['type']} {pos['strike']})\n"
-                                f"الكمية: {old_qty} → {new_qty} | متوسط الدخول: ${pos['entry_price']:.2f}"
+                                f"➕ تعزيز مع الاتجاه ({pos['type']} {pos['strike']})\n"
+                                f"الكمية: {old_qty} → {new_qty} | متوسط: ${pos['entry_price']:.2f}\n"
+                                f"Chop: {chop} | وقف القمة: ${pos['stop_price']:.2f}"
                             )
-
-                    if pct >= rp["fast_tp_pct"]:
-                        pos["trailing_active"] = True
-                        new_stop = round(pos["peak_price"] * (1.0 - rp["trail_step_pct"]), 2)
-                        if new_stop > pos.get("stop_price", 0.0):
-                            pos["stop_price"] = new_stop
 
                     close_reason = None
                     if pos.get("trailing_active") and cur_opt <= pos.get("stop_price", 0.0):
-                        close_reason = "TRAILING TP/SL"
+                        close_reason = f"TRAILING PEAK (Chop {chop})"
                     elif pct <= -rp["hard_sl_pct"] and held_sec >= MIN_HOLD_SECONDS:
                         state["sl_breach_count"] = state.get("sl_breach_count", 0) + 1
                         if state["sl_breach_count"] >= rp["sl_confirm_bars"]:
@@ -545,6 +568,9 @@ def trading_loop():
                             state["daily_wins"] += 1
                         else:
                             state["daily_losses"] += 1
+
+                        if "HARD SL" in close_reason:
+                            state["cooldown_cycles"] = SL_COOLDOWN_CYCLES
 
                         state["trade_history"].append({
                             "date": state["daily_date"],
@@ -578,54 +604,58 @@ def trading_loop():
                         save_state()
 
                 elif can_trade_now() and len(state["prices"]) >= 25:
-                    ema9 = calc_ema(state["prices"], 9)
-                    ema21 = calc_ema(state["prices"], 21)
-                    rsi = calc_rsi(state["prices"], RSI_PERIOD)
-                    adx = calc_adx_proxy(state["prices"], ADX_PERIOD)
-                    prev_spx = state["prices"][-2]
-                    diff = abs(spx - prev_spx)
-
-                    opt_type = "CALL" if ema9 > ema21 else "PUT"
-                    rsi_ok = (opt_type == "CALL" and rsi < RSI_OVERBOUGHT) or (opt_type == "PUT" and rsi > RSI_OVERSOLD)
-
-                    if (
-                        diff >= 0.45
-                        and abs(ema9 - ema21) >= 0.35
-                        and adx >= rp["min_adx"]
-                        and rsi_ok
-                        and passes_level_filters(spx, opt_type)
-                    ):
-                        strike = int(round(spx))
-                        entry_price = 2.40
-                        qty = max(1, min(BASE_CONTRACTS, rp["max_contracts"]))
-                        state["position"] = {
-                            "type": opt_type,
-                            "strike": strike,
-                            "qty": qty,
-                            "scale_step": 1,
-                            "entry_price": entry_price,
-                            "current_price": entry_price,
-                            "peak_price": entry_price,
-                            "stop_price": round(entry_price * (1.0 - rp["hard_sl_pct"]), 2),
-                            "trailing_active": False,
-                            "entry_spx": spx,
-                            "entry_ts": time.time(),
-                        }
-                        state["sl_breach_count"] = 0
+                    if state.get("cooldown_cycles", 0) > 0:
+                        state["cooldown_cycles"] -= 1
                         save_state()
+                    else:
+                        ema9 = calc_ema(state["prices"], 9)
+                        ema21 = calc_ema(state["prices"], 21)
+                        rsi = calc_rsi(state["prices"], RSI_PERIOD)
+                        adx = calc_adx_proxy(state["prices"], ADX_PERIOD)
+                        prev_spx = state["prices"][-2]
+                        diff = abs(spx - prev_spx)
 
-                        card = generate_trade_card(
-                            "BUY", opt_type, strike, qty,
-                            entry_price, entry_price, spx, 0.0, COMMISSION_PER_SIDE * qty,
-                            note=f"{RISK_PROFILE} | RSI {rsi} | ADX {adx}",
-                        )
-                        mode_txt = "محاكاة" if SIMULATION_MODE else "حقيقي"
-                        caption = (
-                            f"🚀 SPX {opt_type} BUY ({mode_txt} - {RISK_PROFILE})\n"
-                            f"العقد: {opt_type} {strike} | الكمية: {qty} (حد التوسع {rp['max_contracts']})\n"
-                            f"RSI: {rsi} | ADX: {adx} | SPX: {spx:.2f}"
-                        )
-                        send_telegram_photo(card, caption)
+                        opt_type = "CALL" if ema9 > ema21 else "PUT"
+                        rsi_ok = (opt_type == "CALL" and rsi < RSI_OVERBOUGHT) or (opt_type == "PUT" and rsi > RSI_OVERSOLD)
+
+                        if (
+                            diff >= 0.45
+                            and abs(ema9 - ema21) >= 0.35
+                            and adx >= rp["min_adx"]
+                            and rsi_ok
+                            and passes_level_filters(spx, opt_type)
+                        ):
+                            strike = int(round(spx))
+                            entry_price = 2.40
+                            qty = max(1, min(BASE_CONTRACTS, rp["max_contracts"]))
+                            state["position"] = {
+                                "type": opt_type,
+                                "strike": strike,
+                                "qty": qty,
+                                "scale_step": 1,
+                                "entry_price": entry_price,
+                                "current_price": entry_price,
+                                "peak_price": entry_price,
+                                "stop_price": round(entry_price * (1.0 - rp["hard_sl_pct"]), 2),
+                                "trailing_active": False,
+                                "entry_spx": spx,
+                                "entry_ts": time.time(),
+                            }
+                            state["sl_breach_count"] = 0
+                            save_state()
+
+                            card = generate_trade_card(
+                                "BUY", opt_type, strike, qty,
+                                entry_price, entry_price, spx, 0.0, COMMISSION_PER_SIDE * qty,
+                                note=f"{RISK_PROFILE} | RSI {rsi} | ADX {adx} | Chop {chop}",
+                            )
+                            mode_txt = "محاكاة" if SIMULATION_MODE else "حقيقي"
+                            caption = (
+                                f"🚀 SPX {opt_type} BUY ({mode_txt} - {RISK_PROFILE})\n"
+                                f"العقد: {opt_type} {strike} | الكمية: {qty} (حد التوسع {rp['max_contracts']})\n"
+                                f"RSI: {rsi} | ADX: {adx} | Chop: {chop} | SPX: {spx:.2f}"
+                            )
+                            send_telegram_photo(card, caption)
 
                 save_state()
         except Exception as e:
@@ -717,13 +747,14 @@ def telegram_polling_loop():
                             pos_txt = (
                                 f"{pos['type']} {pos['strike']} (x{pos['qty']}) | "
                                 f"الدخول: ${pos['entry_price']:.2f} | الحالي: ${pos['current_price']:.2f}\n"
+                                f"القمة: ${pos.get('peak_price', pos['current_price']):.2f} | وقف القمة: ${pos.get('stop_price', 0.0):.2f}\n"
                                 f"الربح الخام: ${gross:+.2f} | الصافي التقديري: ${net:+.2f}"
                             )
                         send_telegram_text(
                             f"📈 حالة البوت\n"
                             f"الحالة: {run} | السوق: {mkt}\n"
                             f"النمط: {RISK_PROFILE} | حارس اليوم: {guard}\n"
-                            f"SPX: {state['last_spx']:.2f}\n"
+                            f"SPX: {state['last_spx']:.2f} | التهدئة: {state.get('cooldown_cycles', 0)}\n"
                             f"مصدر السعر: {state['data_feed_status']}\n"
                             f"صفقات اليوم: {state['daily_trades']}/{rp['max_daily_trades']} (صافي: ${state['daily_pnl']:+.2f})\n"
                             f"العقد: {pos_txt}"
@@ -733,8 +764,9 @@ def telegram_polling_loop():
                     elif text in ("▶️ تشغيل", "/start"):
                         state["running"] = True
                         state["daily_guard_tripped"] = False
+                        state["cooldown_cycles"] = 0
                         save_state()
-                        send_telegram_text("▶️ تم تشغيل البوت وتصفير حارس اليوم.")
+                        send_telegram_text("▶️ تم تشغيل البوت وتصفير حارس اليوم والتهدئة.")
                     elif text in ("🛑 إيقاف الكل", "/stop"):
                         state["running"] = False
                         save_state()
@@ -790,6 +822,7 @@ def status():
         "running": state["running"],
         "risk_profile": RISK_PROFILE,
         "daily_guard_tripped": state.get("daily_guard_tripped", False),
+        "cooldown_cycles": state.get("cooldown_cycles", 0),
         "simulation_mode": SIMULATION_MODE,
         "market_open": is_market_open(),
         "data_feed_status": state["data_feed_status"],
