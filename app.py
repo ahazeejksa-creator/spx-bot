@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 SPX Momentum & Liquidity Trading Bot (Simulation Mode)
-Standalone Render Web Service + Always-Alive Loop + Market Hours Guard + Live Macro/Actuals Auto-Alert
+Standalone Render Web Service + Always-Alive Loop + Fast Telegram + Market Hours Guard
 """
 import os
 import io
@@ -41,23 +41,25 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID_HERE")
 
 # --- Keep-Alive (Optional) ---
 KEEPALIVE_PING_URL = os.getenv("KEEPALIVE_PING_URL", "").strip()
-KEEPALIVE_INTERVAL_SECONDS = int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "300"))
+KEEPALIVE_INTERVAL_SECONDS = int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "240"))
 
 # --- Capital & Strategy ---
 INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "100000.0"))
 TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0.75"))
 STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.75"))
-POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "15"))
+POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "8"))
 
 # --- Market Hours & Direction Guards ---
 MARKET_HOURS_ONLY = os.getenv("MARKET_HOURS_ONLY", "true").lower() == "true"
 DIRECTION_MODE = os.getenv("DIRECTION_MODE", "long_only").lower()  # "long_only" | "both" | "short_only"
-REQUIRE_TREND_BIAS = os.getenv("REQUIRE_TREND_BIAS", "true").lower() == "true"
+REQUIRE_TREND_BIAS = os.getenv("REQUIRE_TREND_BIAS", "false").lower() == "true"
+MIN_EMA_SPREAD_PCT = float(os.getenv("MIN_EMA_SPREAD_PCT", "0.03"))
+TRADE_COOLDOWN_SECONDS = int(os.getenv("TRADE_COOLDOWN_SECONDS", "180"))
 
-RSI_LONG_MIN = float(os.getenv("RSI_LONG_MIN", "40.0"))
-RSI_LONG_MAX = float(os.getenv("RSI_LONG_MAX", "75.0"))
-RSI_SHORT_MIN = float(os.getenv("RSI_SHORT_MIN", "25.0"))
-RSI_SHORT_MAX = float(os.getenv("RSI_SHORT_MAX", "60.0"))
+RSI_LONG_MIN = float(os.getenv("RSI_LONG_MIN", "38.0"))
+RSI_LONG_MAX = float(os.getenv("RSI_LONG_MAX", "78.0"))
+RSI_SHORT_MIN = float(os.getenv("RSI_SHORT_MIN", "22.0"))
+RSI_SHORT_MAX = float(os.getenv("RSI_SHORT_MAX", "62.0"))
 BASE_POSITION_PCT = float(os.getenv("BASE_POSITION_PCT", "0.40"))
 
 # --- Risk Management ---
@@ -70,7 +72,7 @@ MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "2.5"))
 ENABLE_MACRO_FILTER = os.getenv("ENABLE_MACRO_FILTER", "true").lower() == "true"
 BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS = os.getenv("BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS", "true").lower() == "true"
 NEWS_CACHE_TTL_SECONDS = int(os.getenv("NEWS_CACHE_TTL_SECONDS", "60"))
-NEWS_EVENT_BUFFER_MINUTES = int(os.getenv("NEWS_EVENT_BUFFER_MINUTES", "30"))
+NEWS_EVENT_BUFFER_MINUTES = int(os.getenv("NEWS_EVENT_BUFFER_MINUTES", "20"))
 SEND_MACRO_CARD_ON_COMMAND = os.getenv("SEND_MACRO_CARD_ON_COMMAND", "true").lower() == "true"
 AUTO_SEND_MACRO_ALERTS = os.getenv("AUTO_SEND_MACRO_ALERTS", "true").lower() == "true"
 NEWS_FEED_URLS = [
@@ -364,17 +366,9 @@ def render_macro_card_image(macro_state, now_str):
 
 class MacroSentimentAnalyzer:
     HIGH_IMPACT_KEYWORDS = {
-        "pce": 1.2,
-        "cpi": 1.2,
-        "non-farm": 1.2,
-        "nfp": 1.2,
-        "fomc": 1.4,
-        "fed": 1.1,
-        "interest rate": 1.3,
-        "gdp": 1.0,
-        "unemployment": 0.9,
-        "core inflation": 1.2,
-        "durable": 0.8,
+        "pce": 1.2, "cpi": 1.2, "non-farm": 1.2, "nfp": 1.2,
+        "fomc": 1.4, "fed": 1.1, "interest rate": 1.3, "gdp": 1.0,
+        "unemployment": 0.9, "core inflation": 1.2, "durable": 0.8,
     }
     BULLISH_HINTS = (
         "cooling inflation", "lower than expected", "beats forecast", "stronger than expected",
@@ -385,7 +379,7 @@ class MacroSentimentAnalyzer:
         "rate hike", "tariff", "contraction", "recession", "surge in inflation", "selloff",
     )
 
-    def __init__(self, feed_urls, tz_name="Asia/Riyadh", ttl_seconds=60, buffer_minutes=30):
+    def __init__(self, feed_urls, tz_name="Asia/Riyadh", ttl_seconds=60, buffer_minutes=20):
         self.feed_urls = feed_urls
         self.tz = ZoneInfo(tz_name)
         self.ttl_seconds = ttl_seconds
@@ -467,9 +461,7 @@ class MacroSentimentAnalyzer:
             return None
 
     def _numeric_surprise(self, title_low, actual, forecast, previous):
-        ref = self._to_float(forecast)
-        if ref is None:
-            ref = self._to_float(previous)
+        ref = self._to_float(forecast) or self._to_float(previous)
         a_val = self._to_float(actual)
         if a_val is None or ref is None:
             return 0.0
@@ -482,16 +474,11 @@ class MacroSentimentAnalyzer:
 
     def _parse_ff_xml(self, xml_text, now_dt):
         root = ET.fromstring(xml_text)
-        score = 0.0
-        near_event = False
-        active_window = None
-        events = []
-
+        score, near_event, active_window, events = 0.0, False, None, []
         for ev in root.findall(".//event"):
             country = (ev.findtext("country") or "").strip().upper()
             if country and country != "USD":
                 continue
-
             title = (ev.findtext("title") or "").strip()
             impact = (ev.findtext("impact") or "").strip().lower()
             actual = (ev.findtext("actual") or "").strip()
@@ -508,47 +495,28 @@ class MacroSentimentAnalyzer:
 
             ev_dt = self._parse_event_dt(date_str, time_str)
             local_time_label = ev_dt.strftime("%H:%M KSA") if ev_dt else (time_str or date_str)
-            if ev_dt is not None:
-                diff_min = abs((now_dt - ev_dt).total_seconds()) / 60.0
-                if impact == "high" and diff_min <= self.buffer_minutes:
+            if ev_dt is not None and impact == "high":
+                if abs((now_dt - ev_dt).total_seconds()) / 60.0 <= self.buffer_minutes:
                     near_event = True
                     active_window = local_time_label
 
             score += self._numeric_surprise(t_low, actual, forecast, previous) * weight
             if impact in ("high", "medium") and title:
                 prio = "أولوية مرتفعة" if impact == "high" else "أولوية متوسطة"
-                events.append(
-                    build_event_scenario(
-                        title,
-                        time_label=local_time_label,
-                        impact_label=prio,
-                        actual=actual,
-                        forecast=forecast,
-                        previous=previous,
-                    )
-                )
-
+                events.append(build_event_scenario(title, local_time_label, prio, actual, forecast, previous))
         return score, near_event, active_window, events[:6]
 
     def _parse_rss_headlines(self, xml_text):
         root = ET.fromstring(xml_text)
-        score = 0.0
-        events = []
+        score, events = 0.0, []
         for item in root.findall(".//item")[:20]:
             title = (item.findtext("title") or "").strip()
             desc = (item.findtext("description") or "").strip()
             combined = f"{title} {desc}".lower()
-            item_score = 0.0
-            for phrase in self.BULLISH_HINTS:
-                if phrase in combined:
-                    item_score += 0.5
-            for phrase in self.BEARISH_HINTS:
-                if phrase in combined:
-                    item_score -= 0.5
+            item_score = sum(0.5 for p in self.BULLISH_HINTS if p in combined) - sum(0.5 for p in self.BEARISH_HINTS if p in combined)
             score += item_score
             if title and item_score != 0:
-                prio = "إيجابي متوقع" if item_score > 0 else "سلبي متوقع"
-                events.append(build_event_scenario(title, time_label="RSS", impact_label=prio))
+                events.append(build_event_scenario(title, "RSS", "إيجابي متوقع" if item_score > 0 else "سلبي متوقع"))
         return score, events[:5]
 
     def analyze(self, force=False):
@@ -560,15 +528,13 @@ class MacroSentimentAnalyzer:
         manual_near, manual_window = self._manual_event_window(now_dt)
         post_release, post_win = self._is_post_release_window(now_dt)
 
-        total_score = 0.0
-        near_event = manual_near
+        total_score, near_event = 0.0, manual_near
         active_window = manual_window or post_win
-        collected_events = []
-        sources_ok = []
+        collected_events, sources_ok = [], []
 
         for url in self.feed_urls:
             try:
-                resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+                resp = requests.get(url, timeout=6, headers={"User-Agent": "Mozilla/5.0"})
                 resp.raise_for_status()
                 text = resp.text.strip()
                 if "<weeklyevents" in text or "<event>" in text:
@@ -587,52 +553,34 @@ class MacroSentimentAnalyzer:
                 logger.warning("Macro feed fetch failed (%s): %s", url, e)
 
         if not sources_ok:
-            reason = (
-                f"نافذة خبر عالي التأثير ({manual_window}) — تجنب التذبذب"
-                if manual_near
-                else "تعذر جلب تغذية حية؛ الاعتماد على سيناريوهات المخاطر"
-            )
-            res = self._build_fallback_result(
-                reason, now_dt=now_dt, near_event=manual_near, active_window=active_window, score=0.0
-            )
-            self._cached_result = res
-            self._cache_ts = now_mono
+            reason = f"نافذة خبر عالي التأثير ({manual_window}) — تجنب التذبذب" if manual_near else "تعذر جلب تغذية حية؛ الاعتماد على سيناريوهات المخاطر"
+            res = self._build_fallback_result(reason, now_dt, manual_near, active_window, 0.0)
+            self._cached_result, self._cache_ts = res, now_mono
             return res
 
         if not collected_events and (near_event or post_release):
             collected_events = self._default_events_for_window(active_window or "16:30 KSA")
 
         if near_event:
-            regime, bias = "محايد", 0
-            reason = f"نافذة خبر عالي التأثير ({active_window or 'قريب'}) — تجنب التذبذب"
+            regime, bias, reason = "محايد", 0, f"نافذة خبر عالي التأثير ({active_window or 'قريب'}) — تجنب التذبذب"
         elif total_score >= 0.8:
-            regime, bias = "إيجابي", 1
-            reason = "معطيات اقتصادية/أخبار داعمة للاتجاه الصاعد"
+            regime, bias, reason = "إيجابي", 1, "معطيات اقتصادية/أخبار داعمة للاتجاه الصاعد"
         elif total_score <= -0.8:
-            regime, bias = "سلبي", -1
-            reason = "معطيات اقتصادية/أخبار ضاغطة على السوق"
+            regime, bias, reason = "سلبي", -1, "معطيات اقتصادية/أخبار ضاغطة على السوق"
         else:
-            regime, bias = "محايد", 0
-            reason = "إشارة اقتصادية غير حاسمة أو تذبذب"
+            regime, bias, reason = "محايد", 0, "إشارة اقتصادية غير حاسمة أو تذبذب"
 
         actuals_sig = "|".join(f"{e['title']}:{e.get('actual','')}" for e in collected_events[:5])
         digest = hashlib.sha256(f"{regime}:{total_score:.2f}:{actuals_sig}".encode()).hexdigest()[:10]
         res = {
-            "regime": regime,
-            "bias": bias,
-            "score": round(total_score, 2),
-            "reason": reason,
-            "source": ",".join(sources_ok),
-            "near_high_impact_event": near_event,
-            "post_release_window": post_release,
-            "active_window": active_window,
+            "regime": regime, "bias": bias, "score": round(total_score, 2), "reason": reason,
+            "source": ",".join(sources_ok), "near_high_impact_event": near_event,
+            "post_release_window": post_release, "active_window": active_window,
             "events": collected_events[:5],
             "headlines": [f"{e['title']} ({e['time']}) — {e['impact']}" for e in collected_events[:5]],
-            "digest": digest,
-            "updated_at": now_dt.isoformat(),
+            "digest": digest, "updated_at": now_dt.isoformat(),
         }
-        self._cached_result = res
-        self._cache_ts = now_mono
+        self._cached_result, self._cache_ts = res, now_mono
         return res
 
 
@@ -649,6 +597,7 @@ class SPXSimulator:
         self.is_trading_active = True
         self.last_update_id = None
         self.last_macro_alert_key = None
+        self.last_trade_ts = 0.0
         self.daily_start_equity = initial_capital
         self.daily_date = self.get_today_str()
         self.daily_trades_count = 0
@@ -656,23 +605,18 @@ class SPXSimulator:
         self.position_exposure_pct = 0.0
 
         self.macro_analyzer = MacroSentimentAnalyzer(
-            feed_urls=NEWS_FEED_URLS,
-            tz_name=EOD_TIMEZONE,
-            ttl_seconds=NEWS_CACHE_TTL_SECONDS,
-            buffer_minutes=NEWS_EVENT_BUFFER_MINUTES,
+            NEWS_FEED_URLS, EOD_TIMEZONE, NEWS_CACHE_TTL_SECONDS, NEWS_EVENT_BUFFER_MINUTES
         )
         self.macro_state = self.macro_analyzer.analyze(force=True)
 
-        restored = self.load_state()
-        if not restored:
+        if not self.load_state():
             self.save_state()
 
         self.register_telegram_commands()
         self.send_telegram_alert(
-            f"🚀 *{BOT_BRAND_NAME} Started (Live Polling + Guards)*\n"
+            f"🚀 *{BOT_BRAND_NAME} Started (Fast Mode + Guards)*\n"
             f"وضع البيانات: *{DATA_SOURCE}* | الاتجاه: *{DIRECTION_MODE}*\n"
-            f"حارس أوقات السوق: *{'مفعل' if MARKET_HOURS_ONLY else 'معطل'}*\n"
-            f"حالة السوق الاقتصادية: *{self.macro_state['regime']}*\n"
+            f"حارس السوق: *{'مفعل' if MARKET_HOURS_ONLY else 'معطل'}* | التحديث: *{POLL_INTERVAL_SECONDS}s*\n"
             f"الرصيد النقدي: *${self.cash:,.2f}*"
         )
 
@@ -689,9 +633,7 @@ class SPXSimulator:
         if now_ny.weekday() >= 5:
             return False
         minutes_now = now_ny.hour * 60 + now_ny.minute
-        market_open = 9 * 60 + 30   # 09:30 NY
-        market_close = 16 * 60 + 0  # 16:00 NY
-        return market_open <= minutes_now <= market_close
+        return (9 * 60 + 30) <= minutes_now <= (16 * 60)
 
     def load_state(self):
         if not os.path.exists(STATE_FILE):
@@ -725,23 +667,14 @@ class SPXSimulator:
         state_dir = os.path.dirname(os.path.abspath(STATE_FILE))
         os.makedirs(state_dir, exist_ok=True)
         payload = {
-            "capital": self.capital,
-            "cash": self.cash,
-            "positions": self.positions,
-            "entry_price": self.entry_price,
-            "current_price": self.current_price,
-            "last_indicators": self.last_indicators,
-            "realized_pnl": self.realized_pnl,
-            "trade_history": self.trade_history,
-            "is_trading_active": self.is_trading_active,
-            "last_update_id": self.last_update_id,
-            "last_macro_alert_key": self.last_macro_alert_key,
-            "daily_start_equity": self.daily_start_equity,
-            "daily_date": self.daily_date,
-            "daily_trades_count": self.daily_trades_count,
-            "position_exposure_pct": self.position_exposure_pct,
-            "macro_state": self.macro_state,
-            "saved_at": self.get_now_eod().isoformat(),
+            "capital": self.capital, "cash": self.cash, "positions": self.positions,
+            "entry_price": self.entry_price, "current_price": self.current_price,
+            "last_indicators": self.last_indicators, "realized_pnl": self.realized_pnl,
+            "trade_history": self.trade_history, "is_trading_active": self.is_trading_active,
+            "last_update_id": self.last_update_id, "last_macro_alert_key": self.last_macro_alert_key,
+            "daily_start_equity": self.daily_start_equity, "daily_date": self.daily_date,
+            "daily_trades_count": self.daily_trades_count, "position_exposure_pct": self.position_exposure_pct,
+            "macro_state": self.macro_state, "saved_at": self.get_now_eod().isoformat(),
         }
         try:
             fd, tmp_path = tempfile.mkstemp(dir=state_dir, suffix=".tmp")
@@ -758,7 +691,7 @@ class SPXSimulator:
             requests.post(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
                 json={"commands": BOT_COMMANDS},
-                timeout=5,
+                timeout=6,
             )
         except Exception as e:
             logger.error("Failed to register commands: %s", e)
@@ -779,10 +712,8 @@ class SPXSimulator:
             raise ValueError(f"Insufficient bars: {len(bars)}")
         return pd.DataFrame({
             "timestamp": pd.to_datetime([b["t"] for b in bars], unit="ms"),
-            "open": [float(b["o"]) for b in bars],
-            "high": [float(b["h"]) for b in bars],
-            "low": [float(b["l"]) for b in bars],
-            "close": [float(b["c"]) for b in bars],
+            "open": [float(b["o"]) for b in bars], "high": [float(b["h"]) for b in bars],
+            "low": [float(b["l"]) for b in bars], "close": [float(b["c"]) for b in bars],
             "volume": [float(b.get("v", 0)) for b in bars],
         })
 
@@ -794,7 +725,7 @@ class SPXSimulator:
                 logger.warning("Derayah fetch failed (%s); falling back to mock.", e)
         base_price = self.current_price or 5850.0
         dates = pd.date_range(end=datetime.now(), periods=100, freq="5min")
-        prices = base_price * np.cumprod(1 + np.random.normal(0.0001, 0.0012, 100))
+        prices = base_price * np.cumprod(1 + np.random.normal(0.00015, 0.0011, 100))
         return pd.DataFrame({
             "timestamp": dates,
             "open": prices * (1 + np.random.normal(0, 0.0002, 100)),
@@ -808,11 +739,10 @@ class SPXSimulator:
         df["ema_9"] = df["close"].ewm(span=9, adjust=False).mean()
         df["ema_21"] = df["close"].ewm(span=21, adjust=False).mean()
         delta = df["close"].diff()
-        gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-        loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-        rs = gain / loss
-        df["rsi"] = 100 - (100 / (1 + rs))
-        df["volume_avg_20"] = df["volume"].rolling(window=20).mean()
+        gain = delta.where(delta > 0, 0).rolling(14).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
+        df["rsi"] = 100 - (100 / (1 + (gain / loss)))
+        df["volume_avg_20"] = df["volume"].rolling(20).mean()
         df["volume_ratio"] = df["volume"] / df["volume_avg_20"].replace(0, np.nan)
         return df
 
@@ -829,8 +759,7 @@ class SPXSimulator:
 
     def is_daily_risk_ok(self):
         base_equity = self.daily_start_equity if self.daily_start_equity > 0 else self.capital
-        day_pnl_pct = (self.get_equity() - base_equity) / base_equity * 100.0
-        return day_pnl_pct > -MAX_DAILY_LOSS_PCT
+        return ((self.get_equity() - base_equity) / base_equity * 100.0) > -MAX_DAILY_LOSS_PCT
 
     def get_control_keyboard(self):
         return {
@@ -848,12 +777,10 @@ class SPXSimulator:
             requests.post(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
                 json={
-                    "chat_id": TELEGRAM_CHAT_ID,
-                    "text": message,
-                    "parse_mode": "Markdown",
+                    "chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown",
                     "reply_markup": reply_markup or self.get_control_keyboard(),
                 },
-                timeout=5,
+                timeout=6,
             )
         except Exception as e:
             logger.error("Telegram error: %s", e)
@@ -866,13 +793,11 @@ class SPXSimulator:
             resp = requests.post(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto",
                 data={
-                    "chat_id": TELEGRAM_CHAT_ID,
-                    "caption": caption,
-                    "parse_mode": "Markdown",
+                    "chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "Markdown",
                     "reply_markup": json.dumps(reply_markup or self.get_control_keyboard()),
                 },
                 files={"photo": ("macro_brief.png", image_bytes, "image/png")},
-                timeout=15,
+                timeout=12,
             )
             if not resp.ok:
                 self.send_telegram_alert(caption, reply_markup=reply_markup)
@@ -883,35 +808,30 @@ class SPXSimulator:
     def _format_macro_message(self, m, prefix=""):
         events = m.get("events") or []
         if events:
-            blocks = []
-            for ev in events[:3]:
-                blocks.append(
-                    f"🔔 *{ev['title']}* ({ev['time']}) — _{ev['impact']}_\n"
-                    f"  • الفعلي: *{ev.get('actual','-')}* | التقدير: *{ev.get('forecast','-')}* | السابق: *{ev.get('previous','-')}*\n"
-                    f"  • عدسة SPX: {ev.get('lens','')}\n"
-                    f"  • إيجابي: {ev['bull_case']}\n"
-                    f"  • سلبي: {ev['bear_case']}"
-                )
+            blocks = [
+                f"🔔 *{ev['title']}* ({ev['time']}) — _{ev['impact']}_\n"
+                f"  • الفعلي: *{ev.get('actual','-')}* | التقدير: *{ev.get('forecast','-')}* | السابق: *{ev.get('previous','-')}*\n"
+                f"  • عدسة SPX: {ev.get('lens','')}\n"
+                f"  • إيجابي: {ev['bull_case']}\n"
+                f"  • سلبي: {ev['bear_case']}"
+                for ev in events[:3]
+            ]
             details = "\n\n".join(blocks)
         else:
             details = "• لا توجد أحداث بارزة مسجلة حالياً"
-
         header = f"{prefix}\n" if prefix else ""
         return (
             f"{header}📰 *تحليل الأخبار والاتجاه الاقتصادي (SPX)*\n"
             f"حالة السوق: *{m['regime']}* ({m['score']:+.2f})\n"
             f"نافذة خبر خطير: *{'نعم' if m['near_high_impact_event'] else 'لا'}*\n"
-            f"السبب: {m['reason']}\n\n"
-            f"{details}\n\n"
-            f"_{BOT_BRAND_NAME}_"
+            f"السبب: {m['reason']}\n\n{details}\n\n_{BOT_BRAND_NAME}_"
         )
 
     def cmd_macro(self):
         self.macro_state = self.macro_analyzer.analyze(force=True)
-        m = self.macro_state
-        text = self._format_macro_message(m)
+        text = self._format_macro_message(self.macro_state)
         if SEND_MACRO_CARD_ON_COMMAND:
-            img = render_macro_card_image(m, self.get_now_eod().strftime("%Y-%m-%d %H:%M KSA"))
+            img = render_macro_card_image(self.macro_state, self.get_now_eod().strftime("%Y-%m-%d %H:%M KSA"))
             if img:
                 self.send_telegram_photo(img, text)
                 return text
@@ -926,10 +846,8 @@ class SPXSimulator:
         window = m.get("active_window") or "live"
         digest = m.get("digest") or "none"
         should_alert = bool(m.get("post_release_window") or (m.get("events") and digest != (self.last_macro_alert_key or "").split("::")[-1]))
-        if not should_alert:
-            return
         alert_key = f"{today}::{window}::{digest}"
-        if alert_key == self.last_macro_alert_key:
+        if not should_alert or alert_key == self.last_macro_alert_key:
             return
         self.last_macro_alert_key = alert_key
         text = self._format_macro_message(m, prefix="⚡ *تحديث أخبار مباشر (تلقائي)*")
@@ -943,8 +861,7 @@ class SPXSimulator:
     def cmd_status(self):
         state = "نشط 🟢" if self.is_trading_active else "متوقف 🔴"
         mkt = "مفتوح 🟢" if self.is_spx_market_open() else "مغلق ⚪"
-        m = self.macro_state or {}
-        ind = self.last_indicators or {}
+        m, ind = self.macro_state or {}, self.last_indicators or {}
         pnl_usd, pnl_pct = self.get_unrealized_pnl()
         msg = (
             "📊 *حالة السوق والصفقات (SPX)*\n"
@@ -959,18 +876,13 @@ class SPXSimulator:
 
     def cmd_balance(self):
         unrealized_usd, _ = self.get_unrealized_pnl()
-        msg = (
-            "💰 *الرصيد الحالي*\n"
-            f"النقد: *${self.cash:,.2f}* | القيمة: *${self.get_equity():,.2f}*\n"
-            f"محقق: *${self.realized_pnl:+,.2f}* | عائم: *${unrealized_usd:+,.2f}*"
-        )
+        msg = f"💰 *الرصيد الحالي*\nالنقد: *${self.cash:,.2f}* | القيمة: *${self.get_equity():,.2f}*\nمحقق: *${self.realized_pnl:+,.2f}* | عائم: *${unrealized_usd:+,.2f}*"
         self.send_telegram_alert(msg)
         return msg
 
     def cmd_pnl(self):
         unrealized_usd, unrealized_pct = self.get_unrealized_pnl()
-        total = self.realized_pnl + unrealized_usd
-        msg = f"📊 *PnL الكلي:* *${total:+,.2f}* (عائم: {unrealized_pct:+.2f}%)"
+        msg = f"📊 *PnL الكلي:* *${self.realized_pnl + unrealized_usd:+,.2f}* (عائم: {unrealized_pct:+.2f}%)"
         self.send_telegram_alert(msg)
         return msg
 
@@ -994,12 +906,8 @@ class SPXSimulator:
     def handle_command(self, raw_text):
         cmd = (raw_text or "").strip().split()[0].lower().split("@")[0]
         mapping = {
-            "/start": self.cmd_start,
-            "/status": self.cmd_status,
-            "/macro": self.cmd_macro,
-            "/balance": self.cmd_balance,
-            "/pnl": self.cmd_pnl,
-            "/forecast": self.cmd_forecast,
+            "/start": self.cmd_start, "/status": self.cmd_status, "/macro": self.cmd_macro,
+            "/balance": self.cmd_balance, "/pnl": self.cmd_pnl, "/forecast": self.cmd_forecast,
             "/stop": self.cmd_stop,
         }
         fn = mapping.get(cmd)
@@ -1012,19 +920,28 @@ class SPXSimulator:
     def poll_telegram_commands(self):
         if TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
             return
-        params = {"timeout": 1}
+        params = {"timeout": 10}
         if self.last_update_id is not None:
             params["offset"] = self.last_update_id + 1
         try:
-            resp = requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates", params=params, timeout=5).json()
+            resp = requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates", params=params, timeout=14).json()
             for upd in resp.get("result", []):
                 self.last_update_id = upd["update_id"]
-                if upd.get("callback_query"):
-                    data = upd["callback_query"].get("data", "")
+                cb = upd.get("callback_query")
+                if cb:
+                    data = cb.get("data", "")
                     if data.startswith("/"):
                         self.handle_command(data)
+                    try:
+                        requests.post(
+                            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery",
+                            json={"callback_query_id": cb.get("id")},
+                            timeout=4,
+                        )
+                    except Exception:
+                        pass
                 else:
-                    txt = upd.get("message", {}).get("text", "")
+                    txt = (upd.get("message") or {}).get("text", "")
                     if txt.startswith("/"):
                         self.handle_command(txt)
         except Exception as e:
@@ -1033,9 +950,7 @@ class SPXSimulator:
     def run_strategy_cycle(self):
         today = self.get_today_str()
         if today != self.daily_date:
-            self.daily_date = today
-            self.daily_start_equity = self.get_equity()
-            self.daily_trades_count = 0
+            self.daily_date, self.daily_start_equity, self.daily_trades_count = today, self.get_equity(), 0
 
         if ENABLE_MACRO_FILTER:
             prev_regime = (self.macro_state or {}).get("regime")
@@ -1043,28 +958,21 @@ class SPXSimulator:
             new_regime = self.macro_state.get("regime")
             if prev_regime and prev_regime != new_regime:
                 self.send_telegram_alert(
-                    f"🧭 *تغير حالة السوق الاقتصادية*\n"
-                    f"من *{prev_regime}* إلى *{new_regime}* ({self.macro_state.get('score', 0):+.2f})\n"
-                    f"السبب: {self.macro_state.get('reason', '')}"
+                    f"🧭 *تغير حالة السوق الاقتصادية*\nمن *{prev_regime}* إلى *{new_regime}* ({self.macro_state.get('score', 0):+.2f})\nالسبب: {self.macro_state.get('reason', '')}"
                 )
                 self.save_state()
             self.maybe_send_live_macro_alert()
 
         df = self.calculate_indicators(self.fetch_spx_data())
-        latest, prev = df.iloc[-1], df.iloc[-2]
+        latest = df.iloc[-1]
         self.current_price = float(latest["close"])
         rsi = float(latest["rsi"]) if not np.isnan(latest["rsi"]) else 50.0
         ema9, ema21 = float(latest["ema_9"]), float(latest["ema_21"])
         volume_ratio = float(latest["volume_ratio"]) if not np.isnan(latest["volume_ratio"]) else 1.0
-        self.effective_daily_cap = (
-            HIGH_LIQUIDITY_MAX_DAILY_TRADES if volume_ratio >= HIGH_LIQUIDITY_VOLUME_RATIO else BASE_MAX_DAILY_TRADES
-        )
+        self.effective_daily_cap = HIGH_LIQUIDITY_MAX_DAILY_TRADES if volume_ratio >= HIGH_LIQUIDITY_VOLUME_RATIO else BASE_MAX_DAILY_TRADES
         self.last_indicators = {"rsi": rsi, "ema_9": ema9, "ema_21": ema21, "volume_ratio": volume_ratio}
 
-        if not self.is_trading_active:
-            return
-
-        if not self.is_spx_market_open():
+        if not self.is_trading_active or not self.is_spx_market_open():
             return
 
         macro = self.macro_state or {"bias": 0, "regime": "محايد", "near_high_impact_event": False}
@@ -1074,9 +982,10 @@ class SPXSimulator:
         if self.positions == 0:
             if not self.is_daily_risk_ok() or self.daily_trades_count >= self.effective_daily_cap:
                 return
-            bull_cross = ema9 > ema21 and prev["ema_9"] <= prev["ema_21"]
-            bear_cross = ema9 < ema21 and prev["ema_9"] >= prev["ema_21"]
+            if (time.monotonic() - self.last_trade_ts) < TRADE_COOLDOWN_SECONDS:
+                return
 
+            spread_pct = ((ema9 - ema21) / max(ema21, 1e-6)) * 100.0
             bias = macro.get("bias", 0)
             long_bias_ok = (bias >= 1) if REQUIRE_TREND_BIAS else (bias >= 0)
             short_bias_ok = (bias <= -1) if REQUIRE_TREND_BIAS else (bias <= 0)
@@ -1084,18 +993,16 @@ class SPXSimulator:
             allow_long = DIRECTION_MODE in ("long_only", "both")
             allow_short = DIRECTION_MODE in ("both", "short_only")
 
-            if allow_long and bull_cross and long_bias_ok and RSI_LONG_MIN < rsi < RSI_LONG_MAX:
-                self.positions = 1
-                self.entry_price = self.current_price
-                self.position_exposure_pct = BASE_POSITION_PCT
+            if allow_long and spread_pct >= MIN_EMA_SPREAD_PCT and long_bias_ok and RSI_LONG_MIN < rsi < RSI_LONG_MAX:
+                self.positions, self.entry_price, self.position_exposure_pct = 1, self.current_price, BASE_POSITION_PCT
                 self.daily_trades_count += 1
+                self.last_trade_ts = time.monotonic()
                 self.save_state()
                 self.send_telegram_alert(f"🚀 *SPX BUY (CALL)* عند *{self.entry_price:.2f}* | *{macro.get('regime')}*")
-            elif allow_short and bear_cross and short_bias_ok and RSI_SHORT_MIN < rsi < RSI_SHORT_MAX:
-                self.positions = -1
-                self.entry_price = self.current_price
-                self.position_exposure_pct = BASE_POSITION_PCT
+            elif allow_short and spread_pct <= -MIN_EMA_SPREAD_PCT and short_bias_ok and RSI_SHORT_MIN < rsi < RSI_SHORT_MAX:
+                self.positions, self.entry_price, self.position_exposure_pct = -1, self.current_price, BASE_POSITION_PCT
                 self.daily_trades_count += 1
+                self.last_trade_ts = time.monotonic()
                 self.save_state()
                 self.send_telegram_alert(f"📉 *SPX SHORT (PUT)* عند *{self.entry_price:.2f}* | *{macro.get('regime')}*")
         else:
@@ -1104,16 +1011,12 @@ class SPXSimulator:
                 self.cash += pnl_usd
                 self.realized_pnl += pnl_usd
                 self.trade_history.append({
-                    "entry": self.entry_price,
-                    "exit": self.current_price,
-                    "pnl_usd": pnl_usd,
-                    "pnl_pct": pnl_pct,
-                    "macro_regime": macro.get("regime"),
-                    "closed_at": self.get_now_eod().isoformat(),
+                    "entry": self.entry_price, "exit": self.current_price,
+                    "pnl_usd": pnl_usd, "pnl_pct": pnl_pct,
+                    "macro_regime": macro.get("regime"), "closed_at": self.get_now_eod().isoformat(),
                 })
-                self.positions = 0
-                self.entry_price = 0.0
-                self.position_exposure_pct = 0.0
+                self.positions, self.entry_price, self.position_exposure_pct = 0, 0.0, 0.0
+                self.last_trade_ts = time.monotonic()
                 self.save_state()
                 self.send_telegram_alert(f"🔔 إغلاق صفقة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*")
 
@@ -1124,14 +1027,16 @@ bot_instance = None
 worker_thread = None
 worker_lock = threading.Lock()
 last_ping_ts = 0.0
+last_heartbeat_ts = 0.0
 
 
 def background_loop():
-    global bot_instance, last_ping_ts
+    global bot_instance, last_ping_ts, last_heartbeat_ts
     if bot_instance is None:
         bot_instance = SPXSimulator(initial_capital=INITIAL_CAPITAL)
     while True:
         try:
+            last_heartbeat_ts = time.monotonic()
             bot_instance.poll_telegram_commands()
             bot_instance.run_strategy_cycle()
             if KEEPALIVE_PING_URL and (time.monotonic() - last_ping_ts) >= KEEPALIVE_INTERVAL_SECONDS:
@@ -1139,13 +1044,14 @@ def background_loop():
                 requests.get(KEEPALIVE_PING_URL, timeout=6)
         except Exception as e:
             logger.exception("Unhandled error in background loop: %s", e)
-        time.sleep(max(3, POLL_INTERVAL_SECONDS))
+        time.sleep(max(2, POLL_INTERVAL_SECONDS))
 
 
 def ensure_worker_started():
     global worker_thread
     with worker_lock:
-        if worker_thread is None or not worker_thread.is_alive():
+        stale = (last_heartbeat_ts > 0) and ((time.monotonic() - last_heartbeat_ts) > 180)
+        if worker_thread is None or not worker_thread.is_alive() or stale:
             worker_thread = threading.Thread(target=background_loop, name="spx-worker", daemon=True)
             worker_thread.start()
 
@@ -1155,7 +1061,13 @@ def ensure_worker_started():
 def health():
     ensure_worker_started()
     regime = bot_instance.macro_state.get("regime") if bot_instance else "initializing"
-    return jsonify({"status": "ok", "data_source": DATA_SOURCE, "macro_regime": regime}), 200
+    return jsonify({
+        "status": "ok",
+        "data_source": DATA_SOURCE,
+        "direction_mode": DIRECTION_MODE,
+        "macro_regime": regime,
+        "worker_alive": bool(worker_thread and worker_thread.is_alive()),
+    }), 200
 
 
 @app.route("/macro-json")
