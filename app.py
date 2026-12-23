@@ -63,11 +63,13 @@ HERO_ZERO_MAX_CONTRACTS = int(os.getenv("HERO_ZERO_MAX_CONTRACTS", "4"))
 HERO_ZERO_TRAIL_GAP_PCT = float(os.getenv("HERO_ZERO_TRAIL_GAP_PCT", "0.10"))
 HERO_ZERO_HARD_SL_PCT = float(os.getenv("HERO_ZERO_HARD_SL_PCT", "0.35"))
 
-# تقنين خفيف للدخول والخروج
-MAX_CHOP_FOR_ENTRY = float(os.getenv("MAX_CHOP_FOR_ENTRY", "3.6"))
+# تقنين الدخول والخروج وكشف الاتجاه اللحظي
+MAX_CHOP_FOR_ENTRY = float(os.getenv("MAX_CHOP_FOR_ENTRY", "3.2"))
+REGIME_CHOP_CEILING = float(os.getenv("REGIME_CHOP_CEILING", "3.4"))
+REGIME_MIN_EMA_SPREAD = float(os.getenv("REGIME_MIN_EMA_SPREAD", "0.35"))
 SL_COOLDOWN_CYCLES = int(os.getenv("SL_COOLDOWN_CYCLES", "1"))
 
-# مستويات الجلسة واتجاهها (اختيارية لتقريب منهجية المحلل)
+# مستويات الجلسة (اختيارية لتقريب منهجية المحلل)
 def _opt_float(name):
     val = os.getenv(name, "").strip()
     if not val:
@@ -81,8 +83,6 @@ PIVOT_LEVEL = _opt_float("PIVOT_LEVEL")
 SUPPORT_LEVEL = _opt_float("SUPPORT_LEVEL")
 RESISTANCE_LEVEL = _opt_float("RESISTANCE_LEVEL")
 INVALIDATION_LEVEL = _opt_float("INVALIDATION_LEVEL")
-SESSION_BIAS = os.getenv("SESSION_BIAS", "neutral").strip().lower()  # bullish | bearish | neutral
-STRICT_BIAS_IN_HERO_ZERO = os.getenv("STRICT_BIAS_IN_HERO_ZERO", "true").lower() == "true"
 
 # فلاتر الزخم والتشبع
 RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
@@ -178,6 +178,7 @@ def default_state():
         "position": None,
         "last_spx": 5853.50,
         "prices": [],
+        "live_regime": "CHOP",
         "sl_breach_count": 0,
         "cooldown_cycles": 0,
         "last_eod_sent": "",
@@ -264,7 +265,7 @@ def can_trade_now():
 
 
 # ==========================================
-# المؤشرات والفلاتر (EMA, RSI, ADX, Chop, Levels, Bias)
+# المؤشرات والفلاتر (EMA, RSI, ADX, Chop, Levels, Live Regime)
 # ==========================================
 def calc_ema(values, period):
     if len(values) < period:
@@ -316,6 +317,23 @@ def calc_chop_ratio(prices, window=10):
     return round(min(10.0, path / net), 2)
 
 
+def detect_live_regime(prices, ema9, ema21, adx, chop, min_adx, hero_zero=False):
+    """يكشف اتجاه السوق لحظياً بدون أي تحيز ثابت: BULLISH | BEARISH | CHOP"""
+    if len(prices) < 25:
+        return "CHOP"
+    spread = ema9 - ema21
+    min_spread = REGIME_MIN_EMA_SPREAD * (0.6 if hero_zero else 1.0)
+    chop_limit = REGIME_CHOP_CEILING * (1.15 if hero_zero else 1.0)
+
+    if chop > chop_limit or adx < min_adx:
+        return "CHOP"
+    if spread >= min_spread and prices[-1] >= ema21:
+        return "BULLISH"
+    if spread <= -min_spread and prices[-1] <= ema21:
+        return "BEARISH"
+    return "CHOP"
+
+
 def passes_level_filters(spx, opt_type):
     if INVALIDATION_LEVEL is not None:
         if opt_type == "CALL" and spx <= INVALIDATION_LEVEL:
@@ -331,19 +349,6 @@ def passes_level_filters(spx, opt_type):
             return False
         if opt_type == "PUT" and spx > PIVOT_LEVEL + 2.0:
             return False
-    return True
-
-
-def passes_session_bias(opt_type, hero_zero=False):
-    bias = SESSION_BIAS if SESSION_BIAS in ("bullish", "bearish", "neutral") else "neutral"
-    if bias == "neutral":
-        return True
-    if hero_zero and not STRICT_BIAS_IN_HERO_ZERO:
-        return True
-    if bias == "bullish":
-        return opt_type == "CALL"
-    if bias == "bearish":
-        return opt_type == "PUT"
     return True
 
 
@@ -468,7 +473,8 @@ def send_eod_report(report_date=None):
         f"💵 صافي اليوم: {sign}${dpnl:,.2f}\n"
         f"🧾 العمولات: ${comm:,.2f}\n"
         f"💰 الرصيد النقدي (Cash): ${state['cash']:,.2f}\n"
-        f"🛡️ النمط: {RISK_PROFILE} | الاتجاه: {SESSION_BIAS} | حارس اليوم: {'مفعّل' if state.get('daily_guard_tripped') else 'آمن'}\n"
+        f"🛡️ النمط: {RISK_PROFILE} | الاتجاه اللحظي: {state.get('live_regime', 'CHOP')}\n"
+        f"حارس اليوم: {'مفعّل' if state.get('daily_guard_tripped') else 'آمن'}\n"
         f"مصدر السعر: {state['data_feed_status']}"
     )
     send_telegram_text(msg)
@@ -520,7 +526,7 @@ def calc_unrealized_pnl(pos, current_opt_price):
 
 
 # ==========================================
-# حلقة التداول الرئيسية (تقنين + Pyramiding + Hero Zero + Bias)
+# حلقة التداول الرئيسية (تحليل لحظي + Pyramiding + Hero Zero)
 # ==========================================
 def trading_loop():
     while True:
@@ -538,6 +544,17 @@ def trading_loop():
                     state["prices"] = state["prices"][-120:]
 
                 chop = calc_chop_ratio(state["prices"], window=10)
+                ema9 = calc_ema(state["prices"], 9)
+                ema21 = calc_ema(state["prices"], 21)
+                rsi = calc_rsi(state["prices"], RSI_PERIOD)
+                adx = calc_adx_proxy(state["prices"], ADX_PERIOD)
+
+                prev_regime = state.get("live_regime", "CHOP")
+                regime = detect_live_regime(state["prices"], ema9, ema21, adx, chop, rp["min_adx"], hero_zero)
+                state["live_regime"] = regime
+                if regime != prev_regime and len(state["prices"]) >= 25:
+                    logger.info(f"Live regime shift: {prev_regime} -> {regime} (ADX={adx}, Chop={chop})")
+
                 pos = state["position"]
 
                 if pos is not None:
@@ -554,12 +571,16 @@ def trading_loop():
                     peak_gain_pct = (pos["peak_price"] - pos["entry_price"]) / pos["entry_price"]
                     held_sec = time.time() - pos["entry_ts"]
 
-                    # تعزيز ذكي (Pyramiding)
+                    # تعزيز ذكي (Pyramiding) فقط عندما يبقى الاتجاه اللحظي موافقاً للعقد
+                    regime_matches_pos = (pos["type"] == "CALL" and regime == "BULLISH") or (
+                        pos["type"] == "PUT" and regime == "BEARISH"
+                    )
                     scale_step = pos.get("scale_step", 1)
                     max_qty = rp["max_contracts"]
                     scale_trigger = (SCALE_IN_TRIGGER_PCT * 0.65) if hero_zero else SCALE_IN_TRIGGER_PCT
                     if (
-                        pos["qty"] < max_qty
+                        regime_matches_pos
+                        and pos["qty"] < max_qty
                         and chop <= (MAX_CHOP_FOR_ENTRY if hero_zero else 2.8)
                         and pct >= scale_trigger * scale_step
                         and not state.get("daily_guard_tripped", False)
@@ -578,7 +599,7 @@ def trading_loop():
                             pos["trailing_active"] = True
                             save_state()
                             send_telegram_text(
-                                f"➕ تعزيز ({mode_tag}) {pos['type']} {pos['strike']}\n"
+                                f"➕ تعزيز ({mode_tag} | {regime}) {pos['type']} {pos['strike']}\n"
                                 f"الكمية: {old_qty} → {new_qty} | متوسط: ${pos['entry_price']:.2f}"
                             )
 
@@ -651,15 +672,10 @@ def trading_loop():
                     if state.get("cooldown_cycles", 0) > 0:
                         state["cooldown_cycles"] -= 1
                         save_state()
-                    else:
-                        ema9 = calc_ema(state["prices"], 9)
-                        ema21 = calc_ema(state["prices"], 21)
-                        rsi = calc_rsi(state["prices"], RSI_PERIOD)
-                        adx = calc_adx_proxy(state["prices"], ADX_PERIOD)
+                    elif regime in ("BULLISH", "BEARISH"):
                         prev_spx = state["prices"][-2]
                         diff = abs(spx - prev_spx)
-
-                        opt_type = "CALL" if ema9 > ema21 else "PUT"
+                        opt_type = "CALL" if regime == "BULLISH" else "PUT"
                         rsi_ok = (opt_type == "CALL" and rsi < RSI_OVERBOUGHT) or (opt_type == "PUT" and rsi > RSI_OVERSOLD)
 
                         min_diff = 0.25 if hero_zero else 0.45
@@ -672,7 +688,6 @@ def trading_loop():
                             and adx >= rp["min_adx"]
                             and rsi_ok
                             and passes_level_filters(spx, opt_type)
-                            and passes_session_bias(opt_type, hero_zero)
                         ):
                             strike = int(round(spx))
                             entry_price = 1.65 if hero_zero else 2.40
@@ -696,12 +711,12 @@ def trading_loop():
                             card = generate_trade_card(
                                 "BUY", opt_type, strike, qty,
                                 entry_price, entry_price, spx, 0.0, COMMISSION_PER_SIDE * qty,
-                                note=f"{mode_tag} | Bias {SESSION_BIAS} | RSI {rsi} | ADX {adx} | Chop {chop}",
+                                note=f"{mode_tag} | {regime} | RSI {rsi} | ADX {adx} | Chop {chop}",
                             )
                             mode_txt = "محاكاة" if SIMULATION_MODE else "حقيقي"
                             caption = (
                                 f"🚀 SPX {opt_type} BUY ({mode_txt} - {mode_tag})\n"
-                                f"العقد: {opt_type} {strike} x{qty} | الاتجاه: {SESSION_BIAS}\n"
+                                f"العقد: {opt_type} {strike} x{qty} | الاتجاه اللحظي: {regime}\n"
                                 f"RSI: {rsi} | ADX: {adx} | سعر الدخول: ${entry_price:.2f} | SPX: {spx:.2f}"
                             )
                             send_telegram_photo(card, caption)
@@ -802,9 +817,9 @@ def telegram_polling_loop():
                         send_telegram_text(
                             f"📈 حالة البوت\n"
                             f"الحالة: {run} | السوق: {mkt}\n"
-                            f"النمط: {RISK_PROFILE} | الاتجاه: {SESSION_BIAS} | هيرو زيرو: {hero_txt}\n"
-                            f"حارس اليوم: {guard} | SPX: {state['last_spx']:.2f}\n"
-                            f"مصدر السعر: {state['data_feed_status']}\n"
+                            f"النمط: {RISK_PROFILE} | الاتجاه اللحظي: {state.get('live_regime', 'CHOP')}\n"
+                            f"هيرو زيرو: {hero_txt} | حارس اليوم: {guard}\n"
+                            f"SPX: {state['last_spx']:.2f} | مصدر السعر: {state['data_feed_status']}\n"
                             f"صفقات اليوم: {state['daily_trades']}/{rp['max_daily_trades']} (صافي: ${state['daily_pnl']:+.2f})\n"
                             f"العقد: {pos_txt}"
                         )
@@ -854,7 +869,7 @@ def index():
         "ok": True,
         "running": state["running"],
         "risk_profile": RISK_PROFILE,
-        "session_bias": SESSION_BIAS,
+        "live_regime": state.get("live_regime", "CHOP"),
         "hero_zero_window": is_hero_zero_window(),
         "market_open": is_market_open(),
         "endpoints": ["/", "/health", "/status"],
@@ -872,8 +887,7 @@ def status():
     return jsonify({
         "running": state["running"],
         "risk_profile": RISK_PROFILE,
-        "session_bias": SESSION_BIAS,
-        "strict_bias_in_hero_zero": STRICT_BIAS_IN_HERO_ZERO,
+        "live_regime": state.get("live_regime", "CHOP"),
         "hero_zero_window": is_hero_zero_window(),
         "daily_guard_tripped": state.get("daily_guard_tripped", False),
         "simulation_mode": SIMULATION_MODE,
