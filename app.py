@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 SPX Momentum & Liquidity Trading Bot (Simulation Mode)
-Standalone Render Web Service + Always-Alive Loop + Fast Telegram + Market Hours Guard
+Standalone Render Web Service + Fast Telegram + Trade Cards (Green/Red) + Market Hours Guard
 """
 import os
 import io
@@ -75,6 +75,7 @@ NEWS_CACHE_TTL_SECONDS = int(os.getenv("NEWS_CACHE_TTL_SECONDS", "60"))
 NEWS_EVENT_BUFFER_MINUTES = int(os.getenv("NEWS_EVENT_BUFFER_MINUTES", "20"))
 SEND_MACRO_CARD_ON_COMMAND = os.getenv("SEND_MACRO_CARD_ON_COMMAND", "true").lower() == "true"
 AUTO_SEND_MACRO_ALERTS = os.getenv("AUTO_SEND_MACRO_ALERTS", "true").lower() == "true"
+SEND_TRADE_CARDS = os.getenv("SEND_TRADE_CARDS", "true").lower() == "true"
 NEWS_FEED_URLS = [
     u.strip()
     for u in os.getenv(
@@ -250,7 +251,6 @@ def _wrap_text(text, max_chars=58):
 
 
 def render_macro_card_image(macro_state, now_str):
-    """Clean, high-contrast economic brief card with highlighted title, numbers, scenarios, and bot brand."""
     if not HAS_PIL:
         return None
     try:
@@ -364,6 +364,87 @@ def render_macro_card_image(macro_state, now_str):
         return None
 
 
+def render_trade_card_image(
+    action,
+    contract_type,
+    entry_price,
+    exit_price=None,
+    pnl_usd=None,
+    pnl_pct=None,
+    regime="محايد",
+    mode_label="MOCK",
+    now_str="",
+):
+    if not HAS_PIL:
+        return None
+    try:
+        width, height = 1040, 520
+        is_close = exit_price is not None and pnl_usd is not None
+        if is_close:
+            is_win = float(pnl_usd) >= 0
+            accent = (34, 197, 94) if is_win else (239, 68, 68)
+            header_bg = (20, 83, 45) if is_win else (127, 29, 29)
+            box_bg = (16, 42, 34) if is_win else (46, 20, 26)
+            status_en = "WIN / PROFIT" if is_win else "LOSS / STOP"
+        else:
+            accent = (34, 197, 94) if contract_type == "CALL" else (245, 158, 11)
+            header_bg = (16, 29, 54)
+            box_bg = (20, 36, 66)
+            status_en = f"OPEN {contract_type}"
+
+        img = Image.new("RGB", (width, height), (10, 18, 34))
+        draw = ImageDraw.Draw(img)
+
+        f_brand = _load_card_font(22, bold=True)
+        f_title = _load_card_font(36, bold=True)
+        f_big = _load_card_font(32, bold=True)
+        f_sub = _load_card_font(20, bold=False)
+        f_badge = _load_card_font(18, bold=True)
+
+        draw.rectangle([0, 0, width, 92], fill=header_bg)
+        draw.rectangle([0, 88, width, 92], fill=accent)
+        draw.text((38, 20), f"SPX {contract_type}  |  {action}", fill=(255, 255, 255), font=f_title)
+        draw.text((38, 58), f"{now_str}  |  Mode: {mode_label}", fill=(226, 232, 240), font=f_sub)
+
+        draw.rounded_rectangle([width - 250, 24, width - 38, 68], radius=20, fill=accent)
+        draw.text((width - 225, 34), status_en, fill=(10, 18, 34), font=f_badge)
+
+        draw.rounded_rectangle([38, 122, 505, 265], radius=14, fill=box_bg, outline=accent, width=2)
+        draw.text((62, 144), "ENTRY PRICE (سعر الدخول)", fill=(148, 163, 184), font=f_sub)
+        draw.text((62, 188), f"{float(entry_price):,.2f}", fill=(255, 255, 255), font=f_big)
+
+        draw.rounded_rectangle([535, 122, width - 38, 265], radius=14, fill=box_bg, outline=accent, width=2)
+        if is_close:
+            draw.text((560, 144), "EXIT PRICE (سعر الخروج)", fill=(148, 163, 184), font=f_sub)
+            draw.text((560, 188), f"{float(exit_price):,.2f}", fill=(255, 255, 255), font=f_big)
+        else:
+            draw.text((560, 144), "CONTRACT / REGIME", fill=(148, 163, 184), font=f_sub)
+            draw.text((560, 188), f"{contract_type}  |  {regime}", fill=(255, 255, 255), font=f_badge)
+
+        draw.rounded_rectangle([38, 292, width - 38, 412], radius=14, fill=(18, 30, 52), outline=accent, width=2)
+        if is_close:
+            pct_str = f"{float(pnl_pct):+.2f}%" if pnl_pct is not None else ""
+            draw.text((64, 315), f"P&L: {float(pnl_usd):+,.2f} USD  ({pct_str})", fill=accent, font=f_big)
+            note = "Simulation paper trade (Derayah live gateway not connected)" if mode_label == "MOCK" else "Live feed"
+            draw.text((64, 366), note, fill=(148, 163, 184), font=f_sub)
+        else:
+            draw.text((64, 318), f"Target: +{TAKE_PROFIT_PCT:.2f}%  |  Stop: -{STOP_LOSS_PCT:.2f}%", fill=(226, 232, 240), font=f_big)
+            draw.text((64, 368), f"Macro Regime: {regime}", fill=(148, 163, 184), font=f_sub)
+
+        draw.rectangle([0, height - 64, width, height], fill=(15, 23, 42))
+        draw.rounded_rectangle([38, height - 50, 310, height - 14], radius=18, fill=(14, 165, 233))
+        draw.text((60, height - 43), BOT_BRAND_NAME, fill=(10, 18, 34), font=f_badge)
+        draw.text((width - 280, height - 42), "SPX Trade Card", fill=(148, 163, 184), font=f_brand)
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        return buf.getvalue()
+    except Exception as e:
+        logger.error("Failed to render trade card image: %s", e)
+        return None
+
+
 class MacroSentimentAnalyzer:
     HIGH_IMPACT_KEYWORDS = {
         "pce": 1.2, "cpi": 1.2, "non-farm": 1.2, "nfp": 1.2,
@@ -425,18 +506,11 @@ class MacroSentimentAnalyzer:
         post_release, post_win = self._is_post_release_window(now_dt)
         digest = hashlib.sha256(f"{near_event}:{active_window}:{len(events)}".encode()).hexdigest()[:10]
         return {
-            "regime": "محايد",
-            "bias": 0,
-            "score": round(float(score), 2),
-            "reason": reason,
-            "source": "fallback_playbook",
-            "near_high_impact_event": bool(near_event),
-            "post_release_window": post_release,
-            "active_window": active_window or post_win,
-            "events": events,
-            "headlines": [f"{e['title']} ({e['time']}) — {e['impact']}" for e in events],
-            "digest": digest,
-            "updated_at": now_dt.isoformat(),
+            "regime": "محايد", "bias": 0, "score": round(float(score), 2), "reason": reason,
+            "source": "fallback_playbook", "near_high_impact_event": bool(near_event),
+            "post_release_window": post_release, "active_window": active_window or post_win,
+            "events": events, "headlines": [f"{e['title']} ({e['time']}) — {e['impact']}" for e in events],
+            "digest": digest, "updated_at": now_dt.isoformat(),
         }
 
     def _parse_event_dt(self, date_str, time_str):
@@ -603,6 +677,7 @@ class SPXSimulator:
         self.daily_trades_count = 0
         self.effective_daily_cap = BASE_MAX_DAILY_TRADES
         self.position_exposure_pct = 0.0
+        self._state_lock = threading.Lock()
 
         self.macro_analyzer = MacroSentimentAnalyzer(
             NEWS_FEED_URLS, EOD_TIMEZONE, NEWS_CACHE_TTL_SECONDS, NEWS_EVENT_BUFFER_MINUTES
@@ -614,8 +689,8 @@ class SPXSimulator:
 
         self.register_telegram_commands()
         self.send_telegram_alert(
-            f"🚀 *{BOT_BRAND_NAME} Started (Fast Mode + Guards)*\n"
-            f"وضع البيانات: *{DATA_SOURCE}* | الاتجاه: *{DIRECTION_MODE}*\n"
+            f"🚀 *{BOT_BRAND_NAME} Started (Fast Mode + Trade Cards)*\n"
+            f"وضع البيانات: *{DATA_SOURCE.upper()}* (محاكاة) | الاتجاه: *{DIRECTION_MODE}*\n"
             f"حارس السوق: *{'مفعل' if MARKET_HOURS_ONLY else 'معطل'}* | التحديث: *{POLL_INTERVAL_SECONDS}s*\n"
             f"الرصيد النقدي: *${self.cash:,.2f}*"
         )
@@ -664,25 +739,26 @@ class SPXSimulator:
             return False
 
     def save_state(self):
-        state_dir = os.path.dirname(os.path.abspath(STATE_FILE))
-        os.makedirs(state_dir, exist_ok=True)
-        payload = {
-            "capital": self.capital, "cash": self.cash, "positions": self.positions,
-            "entry_price": self.entry_price, "current_price": self.current_price,
-            "last_indicators": self.last_indicators, "realized_pnl": self.realized_pnl,
-            "trade_history": self.trade_history, "is_trading_active": self.is_trading_active,
-            "last_update_id": self.last_update_id, "last_macro_alert_key": self.last_macro_alert_key,
-            "daily_start_equity": self.daily_start_equity, "daily_date": self.daily_date,
-            "daily_trades_count": self.daily_trades_count, "position_exposure_pct": self.position_exposure_pct,
-            "macro_state": self.macro_state, "saved_at": self.get_now_eod().isoformat(),
-        }
-        try:
-            fd, tmp_path = tempfile.mkstemp(dir=state_dir, suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, STATE_FILE)
-        except Exception as e:
-            logger.error("Failed to save state: %s", e)
+        with self._state_lock:
+            state_dir = os.path.dirname(os.path.abspath(STATE_FILE))
+            os.makedirs(state_dir, exist_ok=True)
+            payload = {
+                "capital": self.capital, "cash": self.cash, "positions": self.positions,
+                "entry_price": self.entry_price, "current_price": self.current_price,
+                "last_indicators": self.last_indicators, "realized_pnl": self.realized_pnl,
+                "trade_history": self.trade_history, "is_trading_active": self.is_trading_active,
+                "last_update_id": self.last_update_id, "last_macro_alert_key": self.last_macro_alert_key,
+                "daily_start_equity": self.daily_start_equity, "daily_date": self.daily_date,
+                "daily_trades_count": self.daily_trades_count, "position_exposure_pct": self.position_exposure_pct,
+                "macro_state": self.macro_state, "saved_at": self.get_now_eod().isoformat(),
+            }
+            try:
+                fd, tmp_path = tempfile.mkstemp(dir=state_dir, suffix=".tmp")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                os.replace(tmp_path, STATE_FILE)
+            except Exception as e:
+                logger.error("Failed to save state: %s", e)
 
     def register_telegram_commands(self):
         if TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
@@ -796,7 +872,7 @@ class SPXSimulator:
                     "chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "Markdown",
                     "reply_markup": json.dumps(reply_markup or self.get_control_keyboard()),
                 },
-                files={"photo": ("macro_brief.png", image_bytes, "image/png")},
+                files={"photo": ("card.png", image_bytes, "image/png")},
                 timeout=12,
             )
             if not resp.ok:
@@ -865,7 +941,7 @@ class SPXSimulator:
         pnl_usd, pnl_pct = self.get_unrealized_pnl()
         msg = (
             "📊 *حالة السوق والصفقات (SPX)*\n"
-            f"وضع البيانات: *{DATA_SOURCE}* | البوت: *{state}*\n"
+            f"وضع البيانات: *{DATA_SOURCE.upper()}* | البوت: *{state}*\n"
             f"جلسة SPX: *{mkt}* | الاتجاه: *{DIRECTION_MODE}*\n"
             f"اتجاه الأخبار/الاقتصاد: *{m.get('regime', 'محايد')}* ({m.get('score', 0):+.2f})\n"
             f"السعر الحالي: *{self.current_price:.2f}* | RSI: *{ind.get('rsi', 0):.2f}*\n"
@@ -920,11 +996,11 @@ class SPXSimulator:
     def poll_telegram_commands(self):
         if TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
             return
-        params = {"timeout": 10}
+        params = {"timeout": 8}
         if self.last_update_id is not None:
             params["offset"] = self.last_update_id + 1
         try:
-            resp = requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates", params=params, timeout=14).json()
+            resp = requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates", params=params, timeout=12).json()
             for upd in resp.get("result", []):
                 self.last_update_id = upd["update_id"]
                 cb = upd.get("callback_query")
@@ -979,6 +1055,9 @@ class SPXSimulator:
         if BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS and macro.get("near_high_impact_event"):
             return
 
+        now_str = self.get_now_eod().strftime("%Y-%m-%d %H:%M KSA")
+        mode_label = DATA_SOURCE.upper()
+
         if self.positions == 0:
             if not self.is_daily_risk_ok() or self.daily_trades_count >= self.effective_daily_cap:
                 return
@@ -998,85 +1077,140 @@ class SPXSimulator:
                 self.daily_trades_count += 1
                 self.last_trade_ts = time.monotonic()
                 self.save_state()
-                self.send_telegram_alert(f"🚀 *SPX BUY (CALL)* عند *{self.entry_price:.2f}* | *{macro.get('regime')}*")
+                caption = (
+                    f"🚀 *دخول عقد CALL (محاكاة {mode_label})*\n"
+                    f"سعر الدخول: *{self.entry_price:,.2f}* | الحالة: *{macro.get('regime')}*"
+                )
+                if SEND_TRADE_CARDS:
+                    img = render_trade_card_image("BUY", "CALL", self.entry_price, regime=macro.get("regime", "محايد"), mode_label=mode_label, now_str=now_str)
+                    self.send_telegram_photo(img, caption)
+                else:
+                    self.send_telegram_alert(caption)
             elif allow_short and spread_pct <= -MIN_EMA_SPREAD_PCT and short_bias_ok and RSI_SHORT_MIN < rsi < RSI_SHORT_MAX:
                 self.positions, self.entry_price, self.position_exposure_pct = -1, self.current_price, BASE_POSITION_PCT
                 self.daily_trades_count += 1
                 self.last_trade_ts = time.monotonic()
                 self.save_state()
-                self.send_telegram_alert(f"📉 *SPX SHORT (PUT)* عند *{self.entry_price:.2f}* | *{macro.get('regime')}*")
+                caption = (
+                    f"📉 *دخول عقد PUT (محاكاة {mode_label})*\n"
+                    f"سعر الدخول: *{self.entry_price:,.2f}* | الحالة: *{macro.get('regime')}*"
+                )
+                if SEND_TRADE_CARDS:
+                    img = render_trade_card_image("SELL", "PUT", self.entry_price, regime=macro.get("regime", "محايد"), mode_label=mode_label, now_str=now_str)
+                    self.send_telegram_photo(img, caption)
+                else:
+                    self.send_telegram_alert(caption)
         else:
             pnl_usd, pnl_pct = self.get_unrealized_pnl()
             if pnl_pct >= TAKE_PROFIT_PCT or pnl_pct <= -STOP_LOSS_PCT:
+                contract_type = "CALL" if self.positions > 0 else "PUT"
+                entry_px = self.entry_price
+                exit_px = self.current_price
                 self.cash += pnl_usd
                 self.realized_pnl += pnl_usd
                 self.trade_history.append({
-                    "entry": self.entry_price, "exit": self.current_price,
+                    "contract": contract_type, "entry": entry_px, "exit": exit_px,
                     "pnl_usd": pnl_usd, "pnl_pct": pnl_pct,
                     "macro_regime": macro.get("regime"), "closed_at": self.get_now_eod().isoformat(),
                 })
                 self.positions, self.entry_price, self.position_exposure_pct = 0, 0.0, 0.0
                 self.last_trade_ts = time.monotonic()
                 self.save_state()
-                self.send_telegram_alert(f"🔔 إغلاق صفقة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*")
+                icon = "🟢" if pnl_usd >= 0 else "🔴"
+                caption = (
+                    f"{icon} *إغلاق عقد {contract_type} (محاكاة {mode_label})*\n"
+                    f"الدخول: *{entry_px:,.2f}* | الخروج: *{exit_px:,.2f}*\n"
+                    f"النتيجة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*"
+                )
+                if SEND_TRADE_CARDS:
+                    img = render_trade_card_image(
+                        "CLOSE", contract_type, entry_px, exit_price=exit_px,
+                        pnl_usd=pnl_usd, pnl_pct=pnl_pct, regime=macro.get("regime", "محايد"),
+                        mode_label=mode_label, now_str=now_str,
+                    )
+                    self.send_telegram_photo(img, caption)
+                else:
+                    self.send_telegram_alert(caption)
 
 
-# --- Flask Health Server + Self-Healing Background Worker ---
+# --- Flask Health Server + Dedicated Telegram & Strategy Threads ---
 app = Flask(__name__)
 bot_instance = None
-worker_thread = None
+strategy_thread = None
+telegram_thread = None
 worker_lock = threading.Lock()
 last_ping_ts = 0.0
 last_heartbeat_ts = 0.0
 
 
-def background_loop():
-    global bot_instance, last_ping_ts, last_heartbeat_ts
+def init_bot():
+    global bot_instance
     if bot_instance is None:
         bot_instance = SPXSimulator(initial_capital=INITIAL_CAPITAL)
+    return bot_instance
+
+
+def telegram_loop():
+    bot = init_bot()
+    while True:
+        try:
+            bot.poll_telegram_commands()
+        except Exception as e:
+            logger.exception("Telegram loop error: %s", e)
+        time.sleep(1)
+
+
+def strategy_loop():
+    global last_ping_ts, last_heartbeat_ts
+    bot = init_bot()
     while True:
         try:
             last_heartbeat_ts = time.monotonic()
-            bot_instance.poll_telegram_commands()
-            bot_instance.run_strategy_cycle()
+            bot.run_strategy_cycle()
             if KEEPALIVE_PING_URL and (time.monotonic() - last_ping_ts) >= KEEPALIVE_INTERVAL_SECONDS:
                 last_ping_ts = time.monotonic()
                 requests.get(KEEPALIVE_PING_URL, timeout=6)
         except Exception as e:
-            logger.exception("Unhandled error in background loop: %s", e)
+            logger.exception("Strategy loop error: %s", e)
         time.sleep(max(2, POLL_INTERVAL_SECONDS))
 
 
-def ensure_worker_started():
-    global worker_thread
+def ensure_workers_started():
+    global strategy_thread, telegram_thread
     with worker_lock:
+        init_bot()
         stale = (last_heartbeat_ts > 0) and ((time.monotonic() - last_heartbeat_ts) > 180)
-        if worker_thread is None or not worker_thread.is_alive() or stale:
-            worker_thread = threading.Thread(target=background_loop, name="spx-worker", daemon=True)
-            worker_thread.start()
+        if strategy_thread is None or not strategy_thread.is_alive() or stale:
+            strategy_thread = threading.Thread(target=strategy_loop, name="spx-strategy", daemon=True)
+            strategy_thread.start()
+        if telegram_thread is None or not telegram_thread.is_alive():
+            telegram_thread = threading.Thread(target=telegram_loop, name="spx-telegram", daemon=True)
+            telegram_thread.start()
 
 
 @app.route("/")
 @app.route("/health")
 def health():
-    ensure_worker_started()
+    ensure_workers_started()
     regime = bot_instance.macro_state.get("regime") if bot_instance else "initializing"
     return jsonify({
         "status": "ok",
         "data_source": DATA_SOURCE,
         "direction_mode": DIRECTION_MODE,
+        "market_hours_only": MARKET_HOURS_ONLY,
         "macro_regime": regime,
-        "worker_alive": bool(worker_thread and worker_thread.is_alive()),
+        "strategy_alive": bool(strategy_thread and strategy_thread.is_alive()),
+        "telegram_alive": bool(telegram_thread and telegram_thread.is_alive()),
     }), 200
 
 
 @app.route("/macro-json")
 def macro_json():
-    ensure_worker_started()
+    ensure_workers_started()
     return jsonify(bot_instance.macro_state if bot_instance else {}), 200
 
 
 if __name__ == "__main__":
-    ensure_worker_started()
+    ensure_workers_started()
     port = int(os.getenv("PORT", "10000"))
     app.run(host="0.0.0.0", port=port)
