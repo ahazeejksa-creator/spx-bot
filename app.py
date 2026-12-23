@@ -43,8 +43,9 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID_HERE")
 KEEPALIVE_PING_URL = os.getenv("KEEPALIVE_PING_URL", "").strip()
 KEEPALIVE_INTERVAL_SECONDS = int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "240"))
 
-# --- Capital & Strategy ---
-INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "100000.0"))
+# --- Capital & Strategy (Realistic / Derayah-like defaults) ---
+INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "10000.0"))
+MOCK_INITIAL_SPX = float(os.getenv("MOCK_INITIAL_SPX", "5950.0"))
 TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0.75"))
 STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.75"))
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "8"))
@@ -60,7 +61,8 @@ RSI_LONG_MIN = float(os.getenv("RSI_LONG_MIN", "38.0"))
 RSI_LONG_MAX = float(os.getenv("RSI_LONG_MAX", "78.0"))
 RSI_SHORT_MIN = float(os.getenv("RSI_SHORT_MIN", "22.0"))
 RSI_SHORT_MAX = float(os.getenv("RSI_SHORT_MAX", "62.0"))
-BASE_POSITION_PCT = float(os.getenv("BASE_POSITION_PCT", "0.40"))
+BASE_POSITION_PCT = float(os.getenv("BASE_POSITION_PCT", "0.05"))
+CONTRACT_SCALE = float(os.getenv("CONTRACT_SCALE", "0.25"))
 
 # --- Risk Management ---
 BASE_MAX_DAILY_TRADES = int(os.getenv("BASE_MAX_DAILY_TRADES", "6"))
@@ -425,7 +427,7 @@ def render_trade_card_image(
         if is_close:
             pct_str = f"{float(pnl_pct):+.2f}%" if pnl_pct is not None else ""
             draw.text((64, 315), f"P&L: {float(pnl_usd):+,.2f} USD  ({pct_str})", fill=accent, font=f_big)
-            note = "Simulation paper trade (Derayah live gateway not connected)" if mode_label == "MOCK" else "Live feed"
+            note = "Simulation paper trade (scaled to Derayah-like sizing)" if mode_label == "MOCK" else "Live feed"
             draw.text((64, 366), note, fill=(148, 163, 184), font=f_sub)
         else:
             draw.text((64, 318), f"Target: +{TAKE_PROFIT_PCT:.2f}%  |  Stop: -{STOP_LOSS_PCT:.2f}%", fill=(226, 232, 240), font=f_big)
@@ -659,12 +661,12 @@ class MacroSentimentAnalyzer:
 
 
 class SPXSimulator:
-    def __init__(self, initial_capital=100000.0):
+    def __init__(self, initial_capital=10000.0):
         self.capital = initial_capital
         self.cash = initial_capital
         self.positions = 0
         self.entry_price = 0.0
-        self.current_price = 5850.0
+        self.current_price = MOCK_INITIAL_SPX
         self.last_indicators = {}
         self.realized_pnl = 0.0
         self.trade_history = []
@@ -689,9 +691,9 @@ class SPXSimulator:
 
         self.register_telegram_commands()
         self.send_telegram_alert(
-            f"🚀 *{BOT_BRAND_NAME} Started (Fast Mode + Trade Cards)*\n"
+            f"🚀 *{BOT_BRAND_NAME} Started (Realistic Mock Sizing)*\n"
             f"وضع البيانات: *{DATA_SOURCE.upper()}* (محاكاة) | الاتجاه: *{DIRECTION_MODE}*\n"
-            f"حارس السوق: *{'مفعل' if MARKET_HOURS_ONLY else 'معطل'}* | التحديث: *{POLL_INTERVAL_SECONDS}s*\n"
+            f"حجم المركز: *{BASE_POSITION_PCT*100:.1f}%* × *{CONTRACT_SCALE}* | التحديث: *{POLL_INTERVAL_SECONDS}s*\n"
             f"الرصيد النقدي: *${self.cash:,.2f}*"
         )
 
@@ -799,14 +801,14 @@ class SPXSimulator:
                 return self.fetch_derayah_spx_data()
             except Exception as e:
                 logger.warning("Derayah fetch failed (%s); falling back to mock.", e)
-        base_price = self.current_price or 5850.0
+        base_price = self.current_price if 5000.0 <= self.current_price <= 7500.0 else MOCK_INITIAL_SPX
         dates = pd.date_range(end=datetime.now(), periods=100, freq="5min")
-        prices = base_price * np.cumprod(1 + np.random.normal(0.00015, 0.0011, 100))
+        prices = base_price * np.cumprod(1 + np.random.normal(0.00012, 0.0008, 100))
         return pd.DataFrame({
             "timestamp": dates,
             "open": prices * (1 + np.random.normal(0, 0.0002, 100)),
-            "high": prices * (1 + abs(np.random.normal(0.0005, 0.0005, 100))),
-            "low": prices * (1 - abs(np.random.normal(0.0005, 0.0005, 100))),
+            "high": prices * (1 + abs(np.random.normal(0.0004, 0.0004, 100))),
+            "low": prices * (1 - abs(np.random.normal(0.0004, 0.0004, 100))),
             "close": prices,
             "volume": np.random.randint(10000, 500000, 100),
         })
@@ -826,8 +828,9 @@ class SPXSimulator:
         if self.positions == 0 or self.entry_price <= 0:
             return 0.0, 0.0
         pnl_pct = (self.current_price - self.entry_price) / self.entry_price * self.positions * 100
-        exposure = self.position_exposure_pct if self.position_exposure_pct > 0 else 1.0
-        return self.cash * exposure * (pnl_pct / 100.0), pnl_pct
+        exposure = self.position_exposure_pct if self.position_exposure_pct > 0 else BASE_POSITION_PCT
+        pnl_usd = self.cash * exposure * CONTRACT_SCALE * (pnl_pct / 100.0)
+        return pnl_usd, pnl_pct
 
     def get_equity(self):
         unrealized_usd, _ = self.get_unrealized_pnl()
