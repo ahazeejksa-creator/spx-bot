@@ -45,10 +45,16 @@ KEEPALIVE_INTERVAL_SECONDS = int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "240"))
 
 # --- Capital & Strategy (Realistic / Derayah-like defaults) ---
 INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "10000.0"))
-MOCK_INITIAL_SPX = float(os.getenv("MOCK_INITIAL_SPX", "5950.0"))
+MOCK_INITIAL_SPX = float(os.getenv("MOCK_INITIAL_SPX", "6200.0"))
 TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0.75"))
 STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.75"))
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "8"))
+
+# --- Options Contract Sizing (Explicit Derayah-like Controls) ---
+OPTION_CONTRACT_PRICE = float(os.getenv("OPTION_CONTRACT_PRICE", "2.50"))  # e.g. 2.40 - 3.00
+OPTION_CONTRACTS = int(os.getenv("OPTION_CONTRACTS", "1"))
+OPTION_MULTIPLIER = float(os.getenv("OPTION_MULTIPLIER", "100.0"))
+PNL_MODE = os.getenv("PNL_MODE", "contract").lower()  # "contract" | "exposure"
 
 # --- Market Hours & Direction Guards ---
 MARKET_HOURS_ONLY = os.getenv("MARKET_HOURS_ONLY", "true").lower() == "true"
@@ -148,6 +154,10 @@ EVENT_PLAYBOOKS = {
         "bear_case": "تراجع حاد قد يعكس فتور الاستثمار وتقلب المؤشر.",
     },
 }
+
+
+def get_contract_notional_usd():
+    return max(1.0, OPTION_CONTRACT_PRICE * OPTION_CONTRACTS * OPTION_MULTIPLIER)
 
 
 def build_event_scenario(
@@ -421,17 +431,17 @@ def render_trade_card_image(
             draw.text((560, 188), f"{float(exit_price):,.2f}", fill=(255, 255, 255), font=f_big)
         else:
             draw.text((560, 144), "CONTRACT / REGIME", fill=(148, 163, 184), font=f_sub)
-            draw.text((560, 188), f"{contract_type}  |  {regime}", fill=(255, 255, 255), font=f_badge)
+            draw.text((560, 188), f"@{OPTION_CONTRACT_PRICE:.2f} x{OPTION_CONTRACTS} | {regime}", fill=(255, 255, 255), font=f_badge)
 
         draw.rounded_rectangle([38, 292, width - 38, 412], radius=14, fill=(18, 30, 52), outline=accent, width=2)
         if is_close:
             pct_str = f"{float(pnl_pct):+.2f}%" if pnl_pct is not None else ""
             draw.text((64, 315), f"P&L: {float(pnl_usd):+,.2f} USD  ({pct_str})", fill=accent, font=f_big)
-            note = "Simulation paper trade (scaled to Derayah-like sizing)" if mode_label == "MOCK" else "Live feed"
+            note = f"Contract ref: ${OPTION_CONTRACT_PRICE:.2f} x{OPTION_CONTRACTS} (Notional ${get_contract_notional_usd():,.0f})"
             draw.text((64, 366), note, fill=(148, 163, 184), font=f_sub)
         else:
             draw.text((64, 318), f"Target: +{TAKE_PROFIT_PCT:.2f}%  |  Stop: -{STOP_LOSS_PCT:.2f}%", fill=(226, 232, 240), font=f_big)
-            draw.text((64, 368), f"Macro Regime: {regime}", fill=(148, 163, 184), font=f_sub)
+            draw.text((64, 368), f"Contract Ref: ${OPTION_CONTRACT_PRICE:.2f} x{OPTION_CONTRACTS} | {regime}", fill=(148, 163, 184), font=f_sub)
 
         draw.rectangle([0, height - 64, width, height], fill=(15, 23, 42))
         draw.rounded_rectangle([38, height - 50, 310, height - 14], radius=18, fill=(14, 165, 233))
@@ -691,9 +701,9 @@ class SPXSimulator:
 
         self.register_telegram_commands()
         self.send_telegram_alert(
-            f"🚀 *{BOT_BRAND_NAME} Started (Realistic Mock Sizing)*\n"
-            f"وضع البيانات: *{DATA_SOURCE.upper()}* (محاكاة) | الاتجاه: *{DIRECTION_MODE}*\n"
-            f"حجم المركز: *{BASE_POSITION_PCT*100:.1f}%* × *{CONTRACT_SCALE}* | التحديث: *{POLL_INTERVAL_SECONDS}s*\n"
+            f"🚀 *{BOT_BRAND_NAME} Started (Contract Sizing)*\n"
+            f"وضع البيانات: *{DATA_SOURCE.upper()}* | الاتجاه: *{DIRECTION_MODE}*\n"
+            f"العقد: *${OPTION_CONTRACT_PRICE:.2f} × {OPTION_CONTRACTS}* (قيمة مرجعية ${get_contract_notional_usd():,.0f})\n"
             f"الرصيد النقدي: *${self.cash:,.2f}*"
         )
 
@@ -828,8 +838,11 @@ class SPXSimulator:
         if self.positions == 0 or self.entry_price <= 0:
             return 0.0, 0.0
         pnl_pct = (self.current_price - self.entry_price) / self.entry_price * self.positions * 100
-        exposure = self.position_exposure_pct if self.position_exposure_pct > 0 else BASE_POSITION_PCT
-        pnl_usd = self.cash * exposure * CONTRACT_SCALE * (pnl_pct / 100.0)
+        if PNL_MODE == "exposure":
+            exposure = self.position_exposure_pct if self.position_exposure_pct > 0 else BASE_POSITION_PCT
+            pnl_usd = self.cash * exposure * CONTRACT_SCALE * (pnl_pct / 100.0)
+        else:
+            pnl_usd = get_contract_notional_usd() * (pnl_pct / 100.0)
         return pnl_usd, pnl_pct
 
     def get_equity(self):
@@ -946,6 +959,7 @@ class SPXSimulator:
             "📊 *حالة السوق والصفقات (SPX)*\n"
             f"وضع البيانات: *{DATA_SOURCE.upper()}* | البوت: *{state}*\n"
             f"جلسة SPX: *{mkt}* | الاتجاه: *{DIRECTION_MODE}*\n"
+            f"العقد المرجعي: *${OPTION_CONTRACT_PRICE:.2f} × {OPTION_CONTRACTS}* (${get_contract_notional_usd():,.0f})\n"
             f"اتجاه الأخبار/الاقتصاد: *{m.get('regime', 'محايد')}* ({m.get('score', 0):+.2f})\n"
             f"السعر الحالي: *{self.current_price:.2f}* | RSI: *{ind.get('rsi', 0):.2f}*\n"
             f"الربح/الخسارة العائمة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*"
@@ -1082,7 +1096,7 @@ class SPXSimulator:
                 self.save_state()
                 caption = (
                     f"🚀 *دخول عقد CALL (محاكاة {mode_label})*\n"
-                    f"سعر الدخول: *{self.entry_price:,.2f}* | الحالة: *{macro.get('regime')}*"
+                    f"سعر الدخول: *{self.entry_price:,.2f}* | العقد: *${OPTION_CONTRACT_PRICE:.2f} × {OPTION_CONTRACTS}*"
                 )
                 if SEND_TRADE_CARDS:
                     img = render_trade_card_image("BUY", "CALL", self.entry_price, regime=macro.get("regime", "محايد"), mode_label=mode_label, now_str=now_str)
@@ -1096,7 +1110,7 @@ class SPXSimulator:
                 self.save_state()
                 caption = (
                     f"📉 *دخول عقد PUT (محاكاة {mode_label})*\n"
-                    f"سعر الدخول: *{self.entry_price:,.2f}* | الحالة: *{macro.get('regime')}*"
+                    f"سعر الدخول: *{self.entry_price:,.2f}* | العقد: *${OPTION_CONTRACT_PRICE:.2f} × {OPTION_CONTRACTS}*"
                 )
                 if SEND_TRADE_CARDS:
                     img = render_trade_card_image("SELL", "PUT", self.entry_price, regime=macro.get("regime", "محايد"), mode_label=mode_label, now_str=now_str)
@@ -1114,6 +1128,7 @@ class SPXSimulator:
                 self.trade_history.append({
                     "contract": contract_type, "entry": entry_px, "exit": exit_px,
                     "pnl_usd": pnl_usd, "pnl_pct": pnl_pct,
+                    "contract_price": OPTION_CONTRACT_PRICE, "contracts": OPTION_CONTRACTS,
                     "macro_regime": macro.get("regime"), "closed_at": self.get_now_eod().isoformat(),
                 })
                 self.positions, self.entry_price, self.position_exposure_pct = 0, 0.0, 0.0
@@ -1201,6 +1216,8 @@ def health():
         "data_source": DATA_SOURCE,
         "direction_mode": DIRECTION_MODE,
         "market_hours_only": MARKET_HOURS_ONLY,
+        "option_contract_price": OPTION_CONTRACT_PRICE,
+        "option_contracts": OPTION_CONTRACTS,
         "macro_regime": regime,
         "strategy_alive": bool(strategy_thread and strategy_thread.is_alive()),
         "telegram_alive": bool(telegram_thread and telegram_thread.is_alive()),
