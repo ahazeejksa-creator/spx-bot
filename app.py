@@ -67,7 +67,7 @@ HERO_ZERO_HARD_SL_PCT = float(os.getenv("HERO_ZERO_HARD_SL_PCT", "0.35"))
 MAX_CHOP_FOR_ENTRY = float(os.getenv("MAX_CHOP_FOR_ENTRY", "3.6"))
 SL_COOLDOWN_CYCLES = int(os.getenv("SL_COOLDOWN_CYCLES", "1"))
 
-# مستويات الجلسة (اختيارية)
+# مستويات الجلسة واتجاهها (اختيارية لتقريب منهجية المحلل)
 def _opt_float(name):
     val = os.getenv(name, "").strip()
     if not val:
@@ -81,6 +81,8 @@ PIVOT_LEVEL = _opt_float("PIVOT_LEVEL")
 SUPPORT_LEVEL = _opt_float("SUPPORT_LEVEL")
 RESISTANCE_LEVEL = _opt_float("RESISTANCE_LEVEL")
 INVALIDATION_LEVEL = _opt_float("INVALIDATION_LEVEL")
+SESSION_BIAS = os.getenv("SESSION_BIAS", "neutral").strip().lower()  # bullish | bearish | neutral
+STRICT_BIAS_IN_HERO_ZERO = os.getenv("STRICT_BIAS_IN_HERO_ZERO", "true").lower() == "true"
 
 # فلاتر الزخم والتشبع
 RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
@@ -262,7 +264,7 @@ def can_trade_now():
 
 
 # ==========================================
-# المؤشرات والفلاتر (EMA, RSI, ADX, Chop, Levels)
+# المؤشرات والفلاتر (EMA, RSI, ADX, Chop, Levels, Bias)
 # ==========================================
 def calc_ema(values, period):
     if len(values) < period:
@@ -329,6 +331,19 @@ def passes_level_filters(spx, opt_type):
             return False
         if opt_type == "PUT" and spx > PIVOT_LEVEL + 2.0:
             return False
+    return True
+
+
+def passes_session_bias(opt_type, hero_zero=False):
+    bias = SESSION_BIAS if SESSION_BIAS in ("bullish", "bearish", "neutral") else "neutral"
+    if bias == "neutral":
+        return True
+    if hero_zero and not STRICT_BIAS_IN_HERO_ZERO:
+        return True
+    if bias == "bullish":
+        return opt_type == "CALL"
+    if bias == "bearish":
+        return opt_type == "PUT"
     return True
 
 
@@ -453,7 +468,7 @@ def send_eod_report(report_date=None):
         f"💵 صافي اليوم: {sign}${dpnl:,.2f}\n"
         f"🧾 العمولات: ${comm:,.2f}\n"
         f"💰 الرصيد النقدي (Cash): ${state['cash']:,.2f}\n"
-        f"🛡️ النمط: {RISK_PROFILE} | حارس اليوم: {'مفعّل' if state.get('daily_guard_tripped') else 'آمن'}\n"
+        f"🛡️ النمط: {RISK_PROFILE} | الاتجاه: {SESSION_BIAS} | حارس اليوم: {'مفعّل' if state.get('daily_guard_tripped') else 'آمن'}\n"
         f"مصدر السعر: {state['data_feed_status']}"
     )
     send_telegram_text(msg)
@@ -505,7 +520,7 @@ def calc_unrealized_pnl(pos, current_opt_price):
 
 
 # ==========================================
-# حلقة التداول الرئيسية (تقنين + Pyramiding + Hero Zero)
+# حلقة التداول الرئيسية (تقنين + Pyramiding + Hero Zero + Bias)
 # ==========================================
 def trading_loop():
     while True:
@@ -539,7 +554,7 @@ def trading_loop():
                     peak_gain_pct = (pos["peak_price"] - pos["entry_price"]) / pos["entry_price"]
                     held_sec = time.time() - pos["entry_ts"]
 
-                    # تعزيز ذكي (Pyramiding) — أنشط في الهيرو زيرو إذا التذبذب غير منفجر
+                    # تعزيز ذكي (Pyramiding)
                     scale_step = pos.get("scale_step", 1)
                     max_qty = rp["max_contracts"]
                     scale_trigger = (SCALE_IN_TRIGGER_PCT * 0.65) if hero_zero else SCALE_IN_TRIGGER_PCT
@@ -657,6 +672,7 @@ def trading_loop():
                             and adx >= rp["min_adx"]
                             and rsi_ok
                             and passes_level_filters(spx, opt_type)
+                            and passes_session_bias(opt_type, hero_zero)
                         ):
                             strike = int(round(spx))
                             entry_price = 1.65 if hero_zero else 2.40
@@ -680,13 +696,13 @@ def trading_loop():
                             card = generate_trade_card(
                                 "BUY", opt_type, strike, qty,
                                 entry_price, entry_price, spx, 0.0, COMMISSION_PER_SIDE * qty,
-                                note=f"{mode_tag} | RSI {rsi} | ADX {adx} | Chop {chop}",
+                                note=f"{mode_tag} | Bias {SESSION_BIAS} | RSI {rsi} | ADX {adx} | Chop {chop}",
                             )
                             mode_txt = "محاكاة" if SIMULATION_MODE else "حقيقي"
                             caption = (
                                 f"🚀 SPX {opt_type} BUY ({mode_txt} - {mode_tag})\n"
-                                f"العقد: {opt_type} {strike} x{qty} | RSI: {rsi} | ADX: {adx}\n"
-                                f"سعر الدخول: ${entry_price:.2f} | SPX: {spx:.2f}"
+                                f"العقد: {opt_type} {strike} x{qty} | الاتجاه: {SESSION_BIAS}\n"
+                                f"RSI: {rsi} | ADX: {adx} | سعر الدخول: ${entry_price:.2f} | SPX: {spx:.2f}"
                             )
                             send_telegram_photo(card, caption)
 
@@ -786,7 +802,7 @@ def telegram_polling_loop():
                         send_telegram_text(
                             f"📈 حالة البوت\n"
                             f"الحالة: {run} | السوق: {mkt}\n"
-                            f"النمط: {RISK_PROFILE} | هيرو زيرو: {hero_txt}\n"
+                            f"النمط: {RISK_PROFILE} | الاتجاه: {SESSION_BIAS} | هيرو زيرو: {hero_txt}\n"
                             f"حارس اليوم: {guard} | SPX: {state['last_spx']:.2f}\n"
                             f"مصدر السعر: {state['data_feed_status']}\n"
                             f"صفقات اليوم: {state['daily_trades']}/{rp['max_daily_trades']} (صافي: ${state['daily_pnl']:+.2f})\n"
@@ -838,6 +854,7 @@ def index():
         "ok": True,
         "running": state["running"],
         "risk_profile": RISK_PROFILE,
+        "session_bias": SESSION_BIAS,
         "hero_zero_window": is_hero_zero_window(),
         "market_open": is_market_open(),
         "endpoints": ["/", "/health", "/status"],
@@ -855,6 +872,8 @@ def status():
     return jsonify({
         "running": state["running"],
         "risk_profile": RISK_PROFILE,
+        "session_bias": SESSION_BIAS,
+        "strict_bias_in_hero_zero": STRICT_BIAS_IN_HERO_ZERO,
         "hero_zero_window": is_hero_zero_window(),
         "daily_guard_tripped": state.get("daily_guard_tripped", False),
         "simulation_mode": SIMULATION_MODE,
