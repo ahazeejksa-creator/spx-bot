@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 SPX Momentum & Liquidity Trading Bot (Simulation Mode)
-Standalone Render Web Service + Background Loop + Real Macro / News Sentiment Guard
+Standalone Render Web Service + Background Loop + Macro Scenarios & Card Generator
 """
+import io
 import os
 import json
 import time
@@ -19,12 +20,19 @@ import pandas as pd
 import requests
 from flask import Flask, jsonify
 
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger("SPXMomentumBot")
 
 # --- Paths & Timezone ---
 STATE_FILE = os.getenv("STATE_FILE", "/tmp/spx_bot_state.json")
 EOD_TIMEZONE = os.getenv("EOD_TIMEZONE", "Asia/Riyadh")
+BOT_BRAND_NAME = os.getenv("BOT_BRAND_NAME", "Iris Ultra bot")
 
 # --- Telegram ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
@@ -53,6 +61,7 @@ ENABLE_MACRO_FILTER = os.getenv("ENABLE_MACRO_FILTER", "true").lower() == "true"
 BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS = os.getenv("BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS", "true").lower() == "true"
 NEWS_CACHE_TTL_SECONDS = int(os.getenv("NEWS_CACHE_TTL_SECONDS", "900"))
 NEWS_EVENT_BUFFER_MINUTES = int(os.getenv("NEWS_EVENT_BUFFER_MINUTES", "30"))
+SEND_MACRO_CARD_ON_COMMAND = os.getenv("SEND_MACRO_CARD_ON_COMMAND", "true").lower() == "true"
 NEWS_FEED_URLS = [
     u.strip()
     for u in os.getenv(
@@ -85,6 +94,119 @@ BOT_COMMANDS = [
     {"command": "stop", "description": "إيقاف جميع الصفقات فوراً وإيقاف التداول"},
 ]
 
+EVENT_PLAYBOOKS = {
+    "pce": {
+        "title_ar": "إنفاق وتضخم PCE",
+        "impact": "أولوية مرتفعة",
+        "bull_case": "قراءة أقل من المتوقع قد تدعم SPX إذا تراجعت العوائد.",
+        "bear_case": "تضخم أعلى من المتوقع قد يضغط على SPX إذا ارتفعت العوائد.",
+    },
+    "gdp": {
+        "title_ar": "الناتج المحلي GDP",
+        "impact": "أولوية مرتفعة",
+        "bull_case": "نمو أقوى من المتوقع يدعم الأرباح ما لم يرفع توقعات الفائدة بقوة.",
+        "bear_case": "تباطؤ حاد أو انكماش قد يزيد الضغط على المخاطرة.",
+    },
+    "cpi": {
+        "title_ar": "مؤشر أسعار المستهلك CPI",
+        "impact": "أولوية مرتفعة",
+        "bull_case": "تباطؤ التضخم يعزز شهية المخاطرة ويدعم SPX.",
+        "bear_case": "قراءة أعلى من المتوقع ترفع العوائد وتضغط على الأسهم.",
+    },
+    "fomc": {
+        "title_ar": "قرار الفائدة / الفيدرالي FOMC",
+        "impact": "أولوية مرتفعة",
+        "bull_case": "لهجة تميل للتيسير أو خفض الفائدة تدعم SPX.",
+        "bear_case": "لهجة متشددة أو إبقاء الفائدة مرتفعة طويلاً يضغط على المؤشر.",
+    },
+    "nfp": {
+        "title_ar": "الوظائف غير الزراعية NFP",
+        "impact": "أولوية مرتفعة",
+        "bull_case": "بيانات متوازنة تدعم النمو دون إشعال التضخم.",
+        "bear_case": "مفاجأة حادة في الأجور أو البطالة قد تسبب انعكاساً سريعاً.",
+    },
+}
+
+
+def build_event_scenario(title, time_label="16:30 KSA", impact_label="أولوية مرتفعة"):
+    low = (title or "").lower()
+    for key, play in EVENT_PLAYBOOKS.items():
+        if key in low or play["title_ar"].lower() in low:
+            return {
+                "title": play["title_ar"],
+                "time": time_label,
+                "impact": impact_label or play["impact"],
+                "bull_case": play["bull_case"],
+                "bear_case": play["bear_case"],
+            }
+    return {
+        "title": title or "حدث اقتصادي أمريكي",
+        "time": time_label,
+        "impact": impact_label,
+        "bull_case": "إيجابي على SPX إذا جاءت القراءة أفضل من التوقعات دون رفع العوائد.",
+        "bear_case": "سلبي على SPX إذا جاءت القراءة أضعف أو أشعلت قلق التضخم/الفائدة.",
+    }
+
+
+def render_macro_card_image(macro_state, now_str):
+    """Render a dark economic brief PNG card similar to the reference style with bot name at the bottom."""
+    if not HAS_PIL:
+        return None
+    try:
+        width, height = 960, 560
+        img = Image.new("RGB", (width, height), (11, 20, 38))
+        draw = ImageDraw.Draw(img)
+
+        # Header & footer bars
+        draw.rectangle([0, 0, width, 86], fill=(17, 31, 58))
+        draw.rectangle([0, height - 62, width, height], fill=(15, 25, 46))
+        draw.rounded_rectangle([28, 108, width - 28, height - 84], radius=16, fill=(20, 35, 62), outline=(45, 76, 122), width=2)
+
+        font_title = ImageFont.load_default()
+        regime = macro_state.get("regime", "محايد")
+        score = macro_state.get("score", 0.0)
+        events = macro_state.get("events") or []
+        primary = events[0] if events else build_event_scenario(
+            "إنفاق وتضخم PCE / GDP",
+            time_label=macro_state.get("active_window") or "16:30 KSA",
+            impact_label="أولوية مرتفعة" if macro_state.get("near_high_impact_event") else "متابعة",
+        )
+
+        regime_color = (34, 197, 94) if regime == "إيجابي" else ((239, 68, 68) if regime == "سلبي" else (245, 158, 11))
+
+        draw.text((48, 22), "ECONOMIC BRIEF  |  SPX MACRO RADAR", fill=(226, 232, 240), font=font_title)
+        draw.text((48, 48), f"{now_str}  •  Regime: {regime} ({score:+.2f})", fill=regime_color, font=font_title)
+
+        draw.text((54, 134), f"Event: {primary['title']}", fill=(248, 250, 252), font=font_title)
+        draw.text((54, 164), f"Time: {primary['time']}   |   Priority: {primary['impact']}", fill=(148, 163, 184), font=font_title)
+
+        draw.line([(54, 196), (width - 54, 196)], fill=(51, 65, 85), width=2)
+
+        draw.text((54, 218), "Bullish Scenario (Positive):", fill=(74, 222, 128), font=font_title)
+        draw.text((54, 244), primary["bull_case"][:96], fill=(226, 232, 240), font=font_title)
+
+        draw.text((54, 286), "Bearish Scenario (Negative):", fill=(248, 113, 113), font=font_title)
+        draw.text((54, 312), primary["bear_case"][:96], fill=(226, 232, 240), font=font_title)
+
+        reason = macro_state.get("reason", "")
+        draw.text((54, 368), f"Guard / Note: {reason[:92]}", fill=(250, 204, 21), font=font_title)
+
+        if len(events) > 1:
+            others = ", ".join(ev["title"] for ev in events[1:4])
+            draw.text((54, 408), f"Other Events: {others[:92]}", fill=(148, 163, 184), font=font_title)
+
+        # Bot brand name at the bottom
+        draw.text((48, height - 40), f"Bot: {BOT_BRAND_NAME}", fill=(56, 189, 248), font=font_title)
+        draw.text((width - 250, height - 40), "Simulation / Guard Active", fill=(148, 163, 184), font=font_title)
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        return buf.getvalue()
+    except Exception as e:
+        logger.error("Failed to render macro card image: %s", e)
+        return None
+
 
 class MacroSentimentAnalyzer:
     HIGH_IMPACT_KEYWORDS = {
@@ -114,30 +236,42 @@ class MacroSentimentAnalyzer:
         self.ttl_seconds = ttl_seconds
         self.buffer_minutes = buffer_minutes
         self._cache_ts = 0.0
-        self._cached_result = self._neutral_result("لم يتم الجلب بعد", source="none")
+        self._cached_result = self._build_fallback_result("لم يتم الجلب بعد", now_dt=datetime.now(self.tz))
 
-    def _neutral_result(self, reason, source="fallback", score=0.0, headlines=None, near_event=False):
-        return {
-            "regime": "محايد",
-            "bias": 0,
-            "score": round(float(score), 2),
-            "reason": reason,
-            "source": source,
-            "near_high_impact_event": bool(near_event),
-            "headlines": headlines or [],
-            "updated_at": datetime.now(self.tz).isoformat(),
-        }
-
-    def _is_manual_event_window(self, now_dt):
+    def _manual_event_window(self, now_dt):
         for raw in MANUAL_HIGH_IMPACT_TIMES:
             try:
                 hh, mm = [int(x) for x in raw.split(":")[:2]]
                 ev = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
                 if abs((now_dt - ev).total_seconds()) <= self.buffer_minutes * 60:
-                    return True, raw
+                    return True, f"{raw} KSA"
             except Exception:
                 continue
         return False, None
+
+    def _default_events_for_window(self, window_label):
+        if "16:30" in window_label:
+            return [
+                build_event_scenario("GDP", time_label=window_label, impact_label="أولوية مرتفعة"),
+                build_event_scenario("PCE", time_label=window_label, impact_label="أولوية مرتفعة"),
+            ]
+        return [build_event_scenario("بيانات اقتصادية أمريكية", time_label=window_label, impact_label="أولوية مرتفعة")]
+
+    def _build_fallback_result(self, reason, now_dt=None, near_event=False, active_window=None, score=0.0):
+        now_dt = now_dt or datetime.now(self.tz)
+        events = self._default_events_for_window(active_window or "16:30 KSA") if near_event else []
+        return {
+            "regime": "محايد",
+            "bias": 0,
+            "score": round(float(score), 2),
+            "reason": reason,
+            "source": "fallback_playbook",
+            "near_high_impact_event": bool(near_event),
+            "active_window": active_window,
+            "events": events,
+            "headlines": [f"{e['title']} ({e['time']}) — {e['impact']}" for e in events],
+            "updated_at": now_dt.isoformat(),
+        }
 
     def _parse_event_dt(self, date_str, time_str):
         if not date_str or not time_str or any(k in time_str.lower() for k in ("tentative", "all day")):
@@ -176,7 +310,8 @@ class MacroSentimentAnalyzer:
         root = ET.fromstring(xml_text)
         score = 0.0
         near_event = False
-        matched = []
+        active_window = None
+        events = []
 
         for ev in root.findall(".//event"):
             country = (ev.findtext("country") or "").strip().upper()
@@ -197,22 +332,25 @@ class MacroSentimentAnalyzer:
                     weight = max(weight, mult)
 
             ev_dt = self._parse_event_dt(date_str, time_str)
+            local_time_label = ev_dt.strftime("%H:%M KSA") if ev_dt else (time_str or date_str)
             if ev_dt is not None:
                 diff_min = abs((now_dt - ev_dt).total_seconds()) / 60.0
                 if impact == "high" and diff_min <= self.buffer_minutes:
                     near_event = True
+                    active_window = local_time_label
 
             score += self._numeric_surprise(t_low, forecast, previous) * weight
             if impact in ("high", "medium") and title:
-                matched.append(f"[{impact.upper()}] {title} ({time_str or date_str})")
+                prio = "أولوية مرتفعة" if impact == "high" else "أولوية متوسطة"
+                events.append(build_event_scenario(title, time_label=local_time_label, impact_label=prio))
 
-        return score, near_event, matched[:6]
+        return score, near_event, active_window, events[:6]
 
     def _parse_rss_headlines(self, xml_text):
         root = ET.fromstring(xml_text)
         score = 0.0
-        headlines = []
-        for item in root.findall(".//item")[:25]:
+        events = []
+        for item in root.findall(".//item")[:20]:
             title = (item.findtext("title") or "").strip()
             desc = (item.findtext("description") or "").strip()
             combined = f"{title} {desc}".lower()
@@ -225,8 +363,9 @@ class MacroSentimentAnalyzer:
                     item_score -= 0.5
             score += item_score
             if title and item_score != 0:
-                headlines.append(f"{'+' if item_score > 0 else '-'} {title}")
-        return score, headlines[:6]
+                prio = "إيجابي متوقع" if item_score > 0 else "سلبي متوقع"
+                events.append(build_event_scenario(title, time_label="RSS", impact_label=prio))
+        return score, events[:5]
 
     def analyze(self, force=False):
         now_mono = time.monotonic()
@@ -234,11 +373,12 @@ class MacroSentimentAnalyzer:
             return self._cached_result
 
         now_dt = datetime.now(self.tz)
-        manual_near, manual_time = self._is_manual_event_window(now_dt)
+        manual_near, manual_window = self._manual_event_window(now_dt)
 
         total_score = 0.0
         near_event = manual_near
-        collected_headlines = []
+        active_window = manual_window
+        collected_events = []
         sources_ok = []
 
         for url in self.feed_urls:
@@ -247,28 +387,39 @@ class MacroSentimentAnalyzer:
                 resp.raise_for_status()
                 text = resp.text.strip()
                 if "<weeklyevents" in text or "<event>" in text:
-                    s, ev_near, items = self._parse_ff_xml(text, now_dt)
+                    s, ev_near, ev_win, ev_list = self._parse_ff_xml(text, now_dt)
                     total_score += s
                     near_event = near_event or ev_near
-                    collected_headlines.extend(items)
+                    active_window = active_window or ev_win
+                    collected_events.extend(ev_list)
                     sources_ok.append(url)
                 elif "<rss" in text or "<feed" in text:
-                    s, items = self._parse_rss_headlines(text)
+                    s, ev_list = self._parse_rss_headlines(text)
                     total_score += s
-                    collected_headlines.extend(items)
+                    collected_events.extend(ev_list)
                     sources_ok.append(url)
             except Exception as e:
                 logger.warning("Macro feed fetch failed (%s): %s", url, e)
 
-        if not sources_ok and not manual_near:
-            res = self._neutral_result("تعذر جلب أخبار حية؛ البقاء على الحياد لحماية الحساب", source="cache_fallback")
+        if not sources_ok:
+            reason = (
+                f"نافذة خبر عالي التأثير ({manual_window}) — تجنب التذبذب"
+                if manual_near
+                else "تعذر جلب تغذية حية؛ الاعتماد على سيناريوهات المخاطر"
+            )
+            res = self._build_fallback_result(
+                reason, now_dt=now_dt, near_event=manual_near, active_window=manual_window, score=0.0
+            )
             self._cached_result = res
             self._cache_ts = now_mono
             return res
 
+        if not collected_events and near_event:
+            collected_events = self._default_events_for_window(active_window or "16:30 KSA")
+
         if near_event:
             regime, bias = "محايد", 0
-            reason = f"نافذة خبر عالي التأثير ({manual_time or 'قريب'}) — تجنب التذبذب"
+            reason = f"نافذة خبر عالي التأثير ({active_window or 'قريب'}) — تجنب التذبذب"
         elif total_score >= 0.8:
             regime, bias = "إيجابي", 1
             reason = "معطيات اقتصادية/أخبار داعمة للاتجاه الصاعد"
@@ -285,9 +436,11 @@ class MacroSentimentAnalyzer:
             "bias": bias,
             "score": round(total_score, 2),
             "reason": reason,
-            "source": ",".join(sources_ok) if sources_ok else "manual_window",
+            "source": ",".join(sources_ok),
             "near_high_impact_event": near_event,
-            "headlines": collected_headlines[:6],
+            "active_window": active_window,
+            "events": collected_events[:5],
+            "headlines": [f"{e['title']} ({e['time']}) — {e['impact']}" for e in collected_events[:5]],
             "digest": digest,
             "updated_at": now_dt.isoformat(),
         }
@@ -328,7 +481,7 @@ class SPXSimulator:
 
         self.register_telegram_commands()
         self.send_telegram_alert(
-            "🚀 *SPX Bot Started (Standalone Simulation)*\n"
+            f"🚀 *{BOT_BRAND_NAME} Started (Standalone Simulation)*\n"
             f"وضع البيانات: *{DATA_SOURCE}* (بدون ربط دراية)\n"
             f"حالة السوق الاقتصادية: *{self.macro_state['regime']}*\n"
             f"الرصيد النقدي: *${self.cash:,.2f}*"
@@ -503,54 +656,108 @@ class SPXSimulator:
         except Exception as e:
             logger.error("Telegram error: %s", e)
 
+    def send_telegram_photo(self, image_bytes, caption, reply_markup=None):
+        if not image_bytes or TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+            self.send_telegram_alert(caption, reply_markup=reply_markup)
+            return
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto",
+                data={
+                    "chat_id": TELEGRAM_CHAT_ID,
+                    "caption": caption,
+                    "parse_mode": "Markdown",
+                    "reply_markup": json.dumps(reply_markup or self.get_control_keyboard()),
+                },
+                files={"photo": ("macro_brief.png", image_bytes, "image/png")},
+                timeout=15,
+            )
+            if not resp.ok:
+                self.send_telegram_alert(caption, reply_markup=reply_markup)
+        except Exception as e:
+            logger.error("Telegram photo error: %s", e)
+            self.send_telegram_alert(caption, reply_markup=reply_markup)
+
     def cmd_macro(self):
         self.macro_state = self.macro_analyzer.analyze(force=True)
         m = self.macro_state
-        lines = "\n".join(f"• {h}" for h in m.get("headlines", [])) or "• لا توجد عناوين بارزة متاحة حالياً"
-        return (
+        events = m.get("events") or []
+        if events:
+            blocks = []
+            for ev in events[:3]:
+                blocks.append(
+                    f"🔔 *{ev['title']}* ({ev['time']}) — _{ev['impact']}_\n"
+                    f"  • إيجابي: {ev['bull_case']}\n"
+                    f"  • سلبي: {ev['bear_case']}"
+                )
+            details = "\n\n".join(blocks)
+        else:
+            details = "• لا توجد أحداث بارزة مسجلة حالياً"
+
+        text = (
             "📰 *تحليل الأخبار والاتجاه الاقتصادي (SPX)*\n"
-            f"حالة السوق: *{m['regime']}*\n"
-            f"الدرجة: *{m['score']:+.2f}* | نافذة خبر خطير: *{'نعم' if m['near_high_impact_event'] else 'لا'}*\n"
+            f"حالة السوق: *{m['regime']}* ({m['score']:+.2f})\n"
+            f"نافذة خبر خطير: *{'نعم' if m['near_high_impact_event'] else 'لا'}*\n"
             f"السبب: {m['reason']}\n\n"
-            f"*أبرز العناوين/الأحداث:*\n{lines}"
+            f"{details}\n\n"
+            f"_{BOT_BRAND_NAME}_"
         )
+        if SEND_MACRO_CARD_ON_COMMAND:
+            img = render_macro_card_image(m, self.get_now_eod().strftime("%Y-%m-%d %H:%M KSA"))
+            if img:
+                self.send_telegram_photo(img, text)
+                return text
+        self.send_telegram_alert(text)
+        return text
 
     def cmd_status(self):
         state = "نشط 🟢" if self.is_trading_active else "متوقف 🔴"
         m = self.macro_state or {}
         ind = self.last_indicators or {}
         pnl_usd, pnl_pct = self.get_unrealized_pnl()
-        return (
+        msg = (
             "📊 *حالة السوق والصفقات (SPX)*\n"
             f"وضع البيانات: *{DATA_SOURCE}* | البوت: *{state}*\n"
             f"اتجاه الأخبار/الاقتصاد: *{m.get('regime', 'محايد')}* ({m.get('score', 0):+.2f})\n"
             f"السعر الحالي: *{self.current_price:.2f}* | RSI: *{ind.get('rsi', 0):.2f}*\n"
             f"الربح/الخسارة العائمة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*"
         )
+        self.send_telegram_alert(msg)
+        return msg
 
     def cmd_balance(self):
         unrealized_usd, _ = self.get_unrealized_pnl()
-        return (
+        msg = (
             "💰 *الرصيد الحالي*\n"
             f"النقد: *${self.cash:,.2f}* | القيمة: *${self.get_equity():,.2f}*\n"
             f"محقق: *${self.realized_pnl:+,.2f}* | عائم: *${unrealized_usd:+,.2f}*"
         )
+        self.send_telegram_alert(msg)
+        return msg
 
     def cmd_pnl(self):
         unrealized_usd, unrealized_pct = self.get_unrealized_pnl()
         total = self.realized_pnl + unrealized_usd
-        return f"📊 *PnL الكلي:* *${total:+,.2f}* (عائم: {unrealized_pct:+.2f}%)"
+        msg = f"📊 *PnL الكلي:* *${total:+,.2f}* (عائم: {unrealized_pct:+.2f}%)"
+        self.send_telegram_alert(msg)
+        return msg
 
     def cmd_forecast(self):
-        return f"📈 هدف الصفقة: *+{TAKE_PROFIT_PCT:.2f}%* | الصفقات المغلقة: *{len(self.trade_history)}*"
+        msg = f"📈 هدف الصفقة: *+{TAKE_PROFIT_PCT:.2f}%* | الصفقات المغلقة: *{len(self.trade_history)}*"
+        self.send_telegram_alert(msg)
+        return msg
 
     def cmd_start(self):
         self.is_trading_active = True
-        return "▶️ تم تفعيل التداول التلقائي."
+        msg = "▶️ تم تفعيل التداول التلقائي."
+        self.send_telegram_alert(msg)
+        return msg
 
     def cmd_stop(self):
         self.is_trading_active = False
-        return "🛑 تم إيقاف التداول التلقائي."
+        msg = "🛑 تم إيقاف التداول التلقائي."
+        self.send_telegram_alert(msg)
+        return msg
 
     def handle_command(self, raw_text):
         cmd = (raw_text or "").strip().split()[0].lower().split("@")[0]
@@ -567,7 +774,6 @@ class SPXSimulator:
         if fn:
             reply = fn()
             self.save_state()
-            self.send_telegram_alert(reply)
             return reply
         return None
 
