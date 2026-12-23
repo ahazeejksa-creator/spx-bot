@@ -1,913 +1,778 @@
-import os
+# -*- coding: utf-8 -*-
+"""
+SPX Momentum & Liquidity Trading Bot (Simulation Mode)
+Integrated with Real Macro / News Sentiment & Event Window Guard + Telegram Control
+"""
 import io
+import os
 import json
 import time
-import random
-import threading
+import hashlib
 import logging
-from datetime import datetime
+import tempfile
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import numpy as np
+import pandas as pd
 import requests
-from flask import Flask, jsonify
-from PIL import Image, ImageDraw, ImageFont
 
-# ==========================================
-# الإعدادات ومتغيرات البيئة (Render Env Vars)
-# ==========================================
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-logger = logging.getLogger("IrisUltraBot")
+try:
+    import matplotlib.pyplot as plt
+    HAS_MATPLOTLIB = True
+except Exception:
+    HAS_MATPLOTLIB = False
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
+logger = logging.getLogger("SPXMomentumBot")
 
-SIMULATION_MODE = os.getenv("SIMULATION_MODE", "true").lower() == "true"
-DATA_SOURCE = os.getenv("DATA_SOURCE", "derayah").lower()  # derayah | mock
-DERAYAH_GATEWAY_URL = os.getenv("DERAYAH_GATEWAY_URL", "").rstrip("/")
+# --- Paths & Timezone ---
+STATE_FILE = os.getenv("STATE_FILE", "/tmp/spx_bot_state.json")
+EOD_TIMEZONE = os.getenv("EOD_TIMEZONE", "Asia/Riyadh")
+EOD_REPORT_TIME = os.getenv("EOD_REPORT_TIME", "16:05")
+
+# --- Telegram ---
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID_HERE")
+
+# --- Capital & Strategy ---
+INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "100000.0"))
+SIMULATION_MODE = True
+TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0.75"))
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.75"))
+POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "5"))
+
+RSI_LONG_MIN = float(os.getenv("RSI_LONG_MIN", "40.0"))
+RSI_LONG_MAX = float(os.getenv("RSI_LONG_MAX", "75.0"))
+RSI_SHORT_MIN = float(os.getenv("RSI_SHORT_MIN", "25.0"))
+RSI_SHORT_MAX = float(os.getenv("RSI_SHORT_MAX", "60.0"))
+PULLBACK_TOLERANCE_PCT = float(os.getenv("PULLBACK_TOLERANCE_PCT", "0.15"))
+
+# --- Smart Scaling & Trailing Stop ---
+ENABLE_SMART_SCALING = os.getenv("ENABLE_SMART_SCALING", "true").lower() == "true"
+BASE_POSITION_PCT = float(os.getenv("BASE_POSITION_PCT", "0.40"))
+SCALE_IN_STEP_PCT = float(os.getenv("SCALE_IN_STEP_PCT", "0.20"))
+MAX_SCALE_LEVELS = int(os.getenv("MAX_SCALE_LEVELS", "3"))
+SCALE_IN_TRIGGER_PCT = float(os.getenv("SCALE_IN_TRIGGER_PCT", "0.35"))
+MAX_TOTAL_EXPOSURE_PCT = float(os.getenv("MAX_TOTAL_EXPOSURE_PCT", "0.80"))
+
+ENABLE_TRAILING_STOP = os.getenv("ENABLE_TRAILING_STOP", "true").lower() == "true"
+TRAILING_ACTIVATION_PCT = float(os.getenv("TRAILING_ACTIVATION_PCT", "0.40"))
+TRAILING_CALLBACK_PCT = float(os.getenv("TRAILING_CALLBACK_PCT", "0.25"))
+ATR_TRAILING_MULTIPLIER = float(os.getenv("ATR_TRAILING_MULTIPLIER", "1.5"))
+
+# --- Risk Management ---
+BASE_MAX_DAILY_TRADES = int(os.getenv("BASE_MAX_DAILY_TRADES", "6"))
+HIGH_LIQUIDITY_MAX_DAILY_TRADES = int(os.getenv("HIGH_LIQUIDITY_MAX_DAILY_TRADES", "12"))
+HIGH_LIQUIDITY_VOLUME_RATIO = float(os.getenv("HIGH_LIQUIDITY_VOLUME_RATIO", "1.3"))
+MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "2.5"))
+
+# --- Macro / News Sentiment Config ---
+ENABLE_MACRO_FILTER = os.getenv("ENABLE_MACRO_FILTER", "true").lower() == "true"
+BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS = os.getenv("BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS", "true").lower() == "true"
+NEWS_CACHE_TTL_SECONDS = int(os.getenv("NEWS_CACHE_TTL_SECONDS", "900"))  # 15 min
+NEWS_EVENT_BUFFER_MINUTES = int(os.getenv("NEWS_EVENT_BUFFER_MINUTES", "30"))
+# Comma-separated RSS/XML URLs (optional; falls back cleanly to neutral if unreachable)
+NEWS_FEED_URLS = [
+    u.strip()
+    for u in os.getenv(
+        "NEWS_FEED_URLS",
+        "https://nfs.faireconomy.media/ff_calendar_thisweek.xml",
+    ).split(",")
+    if u.strip()
+]
+# Optional manual high-impact times in EOD_TIMEZONE (HH:MM), e.g. "16:30,18:30"
+MANUAL_HIGH_IMPACT_TIMES = [
+    t.strip()
+    for t in os.getenv("MANUAL_HIGH_IMPACT_TIMES", "").split(",")
+    if t.strip()
+]
+
+# --- Derayah Global / IBKR Gateway ---
+DATA_SOURCE = os.getenv("DATA_SOURCE", "derayah").lower()
+DERAYAH_GATEWAY_URL = os.getenv("DERAYAH_GATEWAY_URL", "https://localhost:5000/v1/api").rstrip("/")
 DERAYAH_VERIFY_SSL = os.getenv("DERAYAH_VERIFY_SSL", "false").lower() == "true"
 SPX_CONID = os.getenv("SPX_CONID", "416904")
+DERAYAH_BAR_SIZE = os.getenv("DERAYAH_BAR_SIZE", "5min")
+DERAYAH_HISTORY_PERIOD = os.getenv("DERAYAH_HISTORY_PERIOD", "1d")
 
-# منع الخمول
-KEEP_ALIVE_ENABLED = os.getenv("KEEP_ALIVE_ENABLED", "true").lower() == "true"
-SELF_PING_URL = (os.getenv("SELF_PING_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
-KEEP_ALIVE_INTERVAL_SEC = int(os.getenv("KEEP_ALIVE_INTERVAL_SEC", "600"))
-
-# حارس أوقات السوق (9:30 - 16:00 بتوقيت نيويورك)
-ENFORCE_MARKET_HOURS = os.getenv("ENFORCE_MARKET_HOURS", "true").lower() == "true"
-ALLOW_SIM_AFTER_HOURS = os.getenv("ALLOW_SIM_AFTER_HOURS", "false").lower() == "true"
-
-# مسار حفظ الحالة الدائم
-STATE_FILE = os.getenv("STATE_FILE", "bot_state.json")
-
-# إعدادات رأس المال والمخاطر
-INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "100000.0"))
-COMMISSION_PER_SIDE = float(os.getenv("COMMISSION_PER_SIDE", "2.50"))
-SLIPPAGE_USD = float(os.getenv("SLIPPAGE_USD", "0.06"))
-MOCK_MAX_STEP_POINTS = float(os.getenv("MOCK_MAX_STEP_POINTS", "1.8"))
-
-# نمط إدارة المخاطرة: normal | trend | fed_day
-RISK_PROFILE = os.getenv("RISK_PROFILE", "normal").lower()
-MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "3000.0"))
-
-# تقنين الصفقات والتوسع الذكي (Pyramiding)
-MAX_DAILY_TRADES = int(os.getenv("MAX_DAILY_TRADES", "35"))
-FED_MAX_DAILY_TRADES = int(os.getenv("FED_MAX_DAILY_TRADES", "15"))
-BASE_CONTRACTS = int(os.getenv("BASE_CONTRACTS", "1"))
-MAX_CONTRACTS = int(os.getenv("MAX_CONTRACTS", "6"))
-SCALE_IN_TRIGGER_PCT = float(os.getenv("SCALE_IN_TRIGGER_PCT", "0.22"))
-SCALE_IN_STEP_CONTRACTS = int(os.getenv("SCALE_IN_STEP_CONTRACTS", "1"))
-
-# وضع الهيرو زيرو (آخر 10 دقائق من السوق: 15:50 - 16:00 NY)
-HERO_ZERO_WINDOW_MINS = int(os.getenv("HERO_ZERO_WINDOW_MINS", "10"))
-HERO_ZERO_MAX_CONTRACTS = int(os.getenv("HERO_ZERO_MAX_CONTRACTS", "4"))
-HERO_ZERO_TRAIL_GAP_PCT = float(os.getenv("HERO_ZERO_TRAIL_GAP_PCT", "0.10"))
-HERO_ZERO_HARD_SL_PCT = float(os.getenv("HERO_ZERO_HARD_SL_PCT", "0.35"))
-
-# تقنين الدخول والخروج وكشف الاتجاه اللحظي
-MAX_CHOP_FOR_ENTRY = float(os.getenv("MAX_CHOP_FOR_ENTRY", "3.2"))
-REGIME_CHOP_CEILING = float(os.getenv("REGIME_CHOP_CEILING", "3.4"))
-REGIME_MIN_EMA_SPREAD = float(os.getenv("REGIME_MIN_EMA_SPREAD", "0.35"))
-SL_COOLDOWN_CYCLES = int(os.getenv("SL_COOLDOWN_CYCLES", "1"))
-
-# مستويات الجلسة (اختيارية لتقريب منهجية المحلل)
-def _opt_float(name):
-    val = os.getenv(name, "").strip()
-    if not val:
-        return None
-    try:
-        return float(val)
-    except ValueError:
-        return None
-
-PIVOT_LEVEL = _opt_float("PIVOT_LEVEL")
-SUPPORT_LEVEL = _opt_float("SUPPORT_LEVEL")
-RESISTANCE_LEVEL = _opt_float("RESISTANCE_LEVEL")
-INVALIDATION_LEVEL = _opt_float("INVALIDATION_LEVEL")
-
-# فلاتر الزخم والتشبع
-RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
-RSI_OVERBOUGHT = float(os.getenv("RSI_OVERBOUGHT", "72.0"))
-RSI_OVERSOLD = float(os.getenv("RSI_OVERSOLD", "28.0"))
-ADX_PERIOD = int(os.getenv("ADX_PERIOD", "14"))
-MIN_ADX = float(os.getenv("MIN_ADX", "22.0"))
-
-# معاملات افتراضية قبل تطبيق النمط
-BASE_HARD_SL_PCT = float(os.getenv("HARD_SL_PCT", "0.28"))
-BASE_SL_CONFIRM_BARS = int(os.getenv("SL_CONFIRM_BARS", "2"))
-BASE_FAST_TP_PCT = float(os.getenv("FAST_TP_PCT", "0.35"))
-BASE_TRAIL_STEP_PCT = float(os.getenv("TRAIL_STEP_PCT", "0.12"))
-MIN_HOLD_SECONDS = int(os.getenv("MIN_HOLD_SECONDS", "60"))
+BOT_COMMANDS = [
+    {"command": "start", "description": "بدء التداول وعرض أزرار التحكم"},
+    {"command": "status", "description": "عرض حالة السوق والصفقات المفتوحة"},
+    {"command": "macro", "description": "عرض تحليل الأخبار والاتجاه الاقتصادي"},
+    {"command": "balance", "description": "عرض الرصيد الحالي للحساب"},
+    {"command": "pnl", "description": "حساب مجموع الأرباح والخسائر الحالية"},
+    {"command": "forecast", "description": "عرض توقع الربح للصفقة والحساب"},
+    {"command": "stop", "description": "إيقاف جميع الصفقات فوراً وإيقاف التداول"},
+]
 
 
-NY_TZ = ZoneInfo("America/New_York")
-RIYADH_TZ = ZoneInfo("Asia/Riyadh")
+class MacroSentimentAnalyzer:
+    """
+    Fetches economic calendar/news XML feeds, scores real macro sentiment for SPX,
+    detects upcoming high-impact release windows, and caches results with TTL.
+    """
 
-
-def is_hero_zero_window():
-    now_ny = datetime.now(NY_TZ)
-    if now_ny.weekday() >= 5:
-        return False
-    mins = now_ny.hour * 60 + now_ny.minute
-    return (16 * 60 - HERO_ZERO_WINDOW_MINS) <= mins < (16 * 60)
-
-
-def get_risk_params():
-    hero_zero = is_hero_zero_window()
-    if RISK_PROFILE == "fed_day":
-        params = {
-            "hard_sl_pct": max(BASE_HARD_SL_PCT, 0.45),
-            "sl_confirm_bars": max(BASE_SL_CONFIRM_BARS, 3),
-            "fast_tp_pct": 0.40,
-            "trail_step_pct": 0.18,
-            "min_adx": min(MIN_ADX, 18.0),
-            "max_daily_trades": FED_MAX_DAILY_TRADES,
-            "max_contracts": min(MAX_CONTRACTS, 4),
-        }
-    elif RISK_PROFILE == "trend":
-        params = {
-            "hard_sl_pct": min(BASE_HARD_SL_PCT, 0.25),
-            "sl_confirm_bars": BASE_SL_CONFIRM_BARS,
-            "fast_tp_pct": 0.30,
-            "trail_step_pct": 0.10,
-            "min_adx": max(MIN_ADX, 25.0),
-            "max_daily_trades": max(MAX_DAILY_TRADES, 40),
-            "max_contracts": MAX_CONTRACTS,
-        }
-    else:
-        params = {
-            "hard_sl_pct": BASE_HARD_SL_PCT,
-            "sl_confirm_bars": BASE_SL_CONFIRM_BARS,
-            "fast_tp_pct": BASE_FAST_TP_PCT,
-            "trail_step_pct": BASE_TRAIL_STEP_PCT,
-            "min_adx": MIN_ADX,
-            "max_daily_trades": MAX_DAILY_TRADES,
-            "max_contracts": MAX_CONTRACTS,
-        }
-
-    if hero_zero:
-        params["hard_sl_pct"] = HERO_ZERO_HARD_SL_PCT
-        params["fast_tp_pct"] = min(params["fast_tp_pct"], 0.18)
-        params["trail_step_pct"] = HERO_ZERO_TRAIL_GAP_PCT
-        params["min_adx"] = min(params["min_adx"], 18.0)
-        params["max_contracts"] = min(MAX_CONTRACTS, HERO_ZERO_MAX_CONTRACTS)
-    return params
-
-
-app = Flask(__name__)
-state_lock = threading.Lock()
-
-
-# ==========================================
-# إدارة الحالة الدائمة (Persistence)
-# ==========================================
-def default_state():
-    today_ny = datetime.now(NY_TZ).strftime("%Y-%m-%d")
-    return {
-        "running": True,
-        "daily_guard_tripped": False,
-        "initial_capital": INITIAL_CAPITAL,
-        "cash": INITIAL_CAPITAL,
-        "realized_pnl": 0.0,
-        "daily_date": today_ny,
-        "daily_pnl": 0.0,
-        "daily_commissions": 0.0,
-        "daily_trades": 0,
-        "daily_wins": 0,
-        "daily_losses": 0,
-        "trade_history": [],
-        "position": None,
-        "last_spx": 5853.50,
-        "prices": [],
-        "live_regime": "CHOP",
-        "sl_breach_count": 0,
-        "cooldown_cycles": 0,
-        "last_eod_sent": "",
-        "data_feed_status": "no_feed_configured",
-        "gateway_ok": False,
-        "last_update_offset": 0,
+    HIGH_IMPACT_KEYWORDS = {
+        "pce": 1.2,
+        "cpi": 1.2,
+        "non-farm": 1.2,
+        "nfp": 1.2,
+        "fomc": 1.4,
+        "fed": 1.1,
+        "interest rate": 1.3,
+        "gdp": 1.0,
+        "unemployment": 0.9,
+        "core inflation": 1.2,
     }
 
+    BULLISH_HINTS = (
+        "cooling inflation", "lower than expected", "beats forecast", "stronger than expected",
+        "rate cut", "dovish", "soft landing", "rebound", "rally", "eases",
+    )
+    BEARISH_HINTS = (
+        "hotter than expected", "above forecast", "misses forecast", "hawkish",
+        "rate hike", "tariff", "contraction", "recession", "surge in inflation", "selloff",
+    )
 
-def load_state():
-    if os.path.exists(STATE_FILE):
+    def __init__(self, feed_urls, tz_name="Asia/Riyadh", ttl_seconds=900, buffer_minutes=30):
+        self.feed_urls = feed_urls
+        self.tz = ZoneInfo(tz_name)
+        self.ttl_seconds = ttl_seconds
+        self.buffer_minutes = buffer_minutes
+        self._cache_ts = 0.0
+        self._cached_result = self._neutral_result("لم يتم الجلب بعد", source="none")
+
+    def _neutral_result(self, reason, source="fallback", score=0.0, headlines=None, near_event=False):
+        return {
+            "regime": "محايد",
+            "bias": 0,  # 1 = bullish, -1 = bearish, 0 = neutral
+            "score": round(float(score), 2),
+            "reason": reason,
+            "source": source,
+            "near_high_impact_event": bool(near_event),
+            "headlines": headlines or [],
+            "updated_at": datetime.now(self.tz).isoformat(),
+        }
+
+    def _is_manual_event_window(self, now_dt):
+        for raw in MANUAL_HIGH_IMPACT_TIMES:
+            try:
+                hh, mm = [int(x) for x in raw.split(":")[:2]]
+                ev = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if abs((now_dt - ev).total_seconds()) <= self.buffer_minutes * 60:
+                    return True, raw
+            except Exception:
+                continue
+        return False, None
+
+    def _parse_ff_xml(self, xml_text, now_dt):
+        root = ET.fromstring(xml_text)
+        score = 0.0
+        near_event = False
+        matched = []
+
+        for ev in root.findall(".//event"):
+            country = (ev.findtext("country") or "").strip().upper()
+            if country and country != "USD":
+                continue
+
+            title = (ev.findtext("title") or "").strip()
+            impact = (ev.findtext("impact") or "").strip().lower()
+            forecast = (ev.findtext("forecast") or "").strip()
+            previous = (ev.findtext("previous") or "").strip()
+            date_str = (ev.findtext("date") or "").strip()
+            time_str = (ev.findtext("time") or "").strip()
+
+            weight = 1.0 if impact == "high" else (0.4 if impact == "medium" else 0.1)
+            t_low = title.lower()
+            for kw, mult in self.HIGH_IMPACT_KEYWORDS.items():
+                if kw in t_low:
+                    weight = max(weight, mult)
+
+            # Check event proximity if parsable
+            ev_dt = self._parse_event_dt(date_str, time_str)
+            if ev_dt is not None:
+                diff_min = abs((now_dt - ev_dt).total_seconds()) / 60.0
+                if impact == "high" and diff_min <= self.buffer_minutes:
+                    near_event = True
+
+            # Numeric surprise heuristic (forecast vs previous)
+            delta = self._numeric_surprise(t_low, forecast, previous) * weight
+            score += delta
+
+            if impact in ("high", "medium") and title:
+                matched.append(f"[{impact.upper()}] {title} ({time_str or date_str})")
+
+        return score, near_event, matched[:6]
+
+    def _parse_event_dt(self, date_str, time_str):
+        if not date_str or not time_str or "tentative" in time_str.lower() or "all day" in time_str.lower():
+            return None
+        for fmt in ("%m-%d-%Y %I:%M%p", "%m-%d-%Y %I:%M %p"):
+            try:
+                dt = datetime.strptime(f"{date_str} {time_str}", fmt).replace(tzinfo=ZoneInfo("America/New_York"))
+                return dt.astimezone(self.tz)
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _to_float(val):
+        if not val:
+            return None
+        cleaned = "".join(ch for ch in val if ch.isdigit() or ch in ".-")
+        try:
+            return float(cleaned)
+        except Exception:
+            return None
+
+    def _numeric_surprise(self, title_low, forecast, previous):
+        f_val = self._to_float(forecast)
+        p_val = self._to_float(previous)
+        if f_val is None or p_val is None:
+            return 0.0
+        diff = f_val - p_val
+        if diff == 0:
+            return 0.0
+        # For inflation/unemployment/claims, higher forecast than previous often pressures equities
+        if any(k in title_low for k in ("cpi", "pce", "inflation", "unemployment", "claims")):
+            return -0.6 if diff > 0 else 0.6
+        return 0.6 if diff > 0 else -0.6
+
+    def _parse_rss_headlines(self, xml_text):
+        root = ET.fromstring(xml_text)
+        score = 0.0
+        headlines = []
+        for item in root.findall(".//item")[:25]:
+            title = (item.findtext("title") or "").strip()
+            desc = (item.findtext("description") or "").strip()
+            combined = f"{title} {desc}".lower()
+            item_score = 0.0
+            for phrase in self.BULLISH_HINTS:
+                if phrase in combined:
+                    item_score += 0.5
+            for phrase in self.BEARISH_HINTS:
+                if phrase in combined:
+                    item_score -= 0.5
+            score += item_score
+            if title and item_score != 0:
+                headlines.append(f"{'+' if item_score > 0 else '-'} {title}")
+        return score, headlines[:6]
+
+    def analyze(self, force=False):
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._cache_ts) < self.ttl_seconds:
+            return self._cached_result
+
+        now_dt = datetime.now(self.tz)
+        manual_near, manual_time = self._is_manual_event_window(now_dt)
+
+        total_score = 0.0
+        near_event = manual_near
+        collected_headlines = []
+        sources_ok = []
+
+        for url in self.feed_urls:
+            try:
+                resp = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+                resp.raise_for_status()
+                text = resp.text.strip()
+                if "<weeklyevents" in text or "<event>" in text:
+                    s, ev_near, items = self._parse_ff_xml(text, now_dt)
+                    total_score += s
+                    near_event = near_event or ev_near
+                    collected_headlines.extend(items)
+                    sources_ok.append(url)
+                elif "<rss" in text or "<feed" in text:
+                    s, items = self._parse_rss_headlines(text)
+                    total_score += s
+                    collected_headlines.extend(items)
+                    sources_ok.append(url)
+            except Exception as e:
+                logger.warning("Macro feed fetch failed (%s): %s", url, e)
+
+        if not sources_ok and not manual_near:
+            res = self._neutral_result("تعذر جلب أخبار حية؛ البقاء على الحياد لحماية الحساب", source="cache_fallback")
+            self._cached_result = res
+            self._cache_ts = now_mono
+            return res
+
+        if near_event:
+            regime = "محايد"
+            bias = 0
+            reason = f"نافذة خبر عالي التأثير ({manual_time or 'قريب'}) — تجنب التذبذب"
+        elif total_score >= 0.8:
+            regime = "إيجابي"
+            bias = 1
+            reason = "معطيات اقتصادية/أخبار داعمة للاتجاه الصاعد"
+        elif total_score <= -0.8:
+            regime = "سلبي"
+            bias = -1
+            reason = "معطيات اقتصادية/أخبار ضاغطة على السوق"
+        else:
+            regime = "محايد"
+            bias = 0
+            reason = "إشارة اقتصادية غير حاسمة أو تذبذب"
+
+        digest = hashlib.sha256(f"{regime}:{total_score:.2f}".encode()).hexdigest()[:8]
+        res = {
+            "regime": regime,
+            "bias": bias,
+            "score": round(total_score, 2),
+            "reason": reason,
+            "source": ",".join(sources_ok) if sources_ok else "manual_window",
+            "near_high_impact_event": near_event,
+            "headlines": collected_headlines[:6],
+            "digest": digest,
+            "updated_at": now_dt.isoformat(),
+        }
+        self._cached_result = res
+        self._cache_ts = now_mono
+        return res
+
+
+class SPXSimulator:
+    def __init__(self, initial_capital=100000.0):
+        self.capital = initial_capital
+        self.cash = initial_capital
+        self.positions = 0
+        self.entry_price = 0.0
+        self.current_price = 5850.0
+        self.last_indicators = {}
+        self.realized_pnl = 0.0
+        self.trade_history = []
+        self.is_trading_active = True
+        self.last_update_id = None
+        self.last_eod_report_date = None
+        self.daily_start_equity = initial_capital
+        self.daily_date = self.get_today_str()
+        self.daily_trades_count = 0
+        self.effective_daily_cap = BASE_MAX_DAILY_TRADES
+        self.scale_level = 0
+        self.position_exposure_pct = 0.0
+        self.highest_price = 0.0
+        self.lowest_price = 0.0
+        self.trailing_stop_price = 0.0
+        self.trailing_active = False
+
+        self.macro_analyzer = MacroSentimentAnalyzer(
+            feed_urls=NEWS_FEED_URLS,
+            tz_name=EOD_TIMEZONE,
+            ttl_seconds=NEWS_CACHE_TTL_SECONDS,
+            buffer_minutes=NEWS_EVENT_BUFFER_MINUTES,
+        )
+        self.macro_state = self.macro_analyzer.analyze(force=True)
+
+        restored = self.load_state()
+        if restored:
+            logger.info("Restored SPX Simulator state from %s | Cash: $%.2f", STATE_FILE, self.cash)
+        else:
+            logger.info("Initialized fresh SPX Simulator with capital: $%.2f", self.capital)
+            self.save_state()
+
+        self.register_telegram_commands()
+        status_note = "تم استعادة الرصيد وسجل الصفقات المحفوظة." if restored else "تم بدء جلسة جديدة."
+        self.send_telegram_alert(
+            "🚀 *SPX Bot Started Successfully!*\n"
+            f"{status_note}\n"
+            f"حالة السوق الاقتصادية: *{self.macro_state['regime']}*\n"
+            f"الرصيد النقدي: *${self.cash:,.2f}* | الصفقات المسجلة: *{len(self.trade_history)}*"
+        )
+
+    def get_now_eod(self):
+        try:
+            return datetime.now(ZoneInfo(EOD_TIMEZONE))
+        except Exception:
+            return datetime.now()
+
+    def get_today_str(self):
+        return self.get_now_eod().strftime("%Y-%m-%d")
+
+    def load_state(self):
+        if not os.path.exists(STATE_FILE):
+            return False
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            base = default_state()
-            base.update(data)
-            return base
-        except Exception as e:
-            logger.error(f"فشل تحميل الحالة من {STATE_FILE}: {e}")
-    return default_state()
-
-
-def save_state():
-    try:
-        folder = os.path.dirname(STATE_FILE)
-        if folder:
-            os.makedirs(folder, exist_ok=True)
-        tmp = f"{STATE_FILE}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, STATE_FILE)
-    except Exception as e:
-        logger.error(f"فشل حفظ الحالة في {STATE_FILE}: {e}")
-
-
-state = load_state()
-
-
-def check_daily_rollover():
-    today_ny = datetime.now(NY_TZ).strftime("%Y-%m-%d")
-    if state.get("daily_date") != today_ny:
-        if state.get("daily_trades", 0) > 0 and state.get("last_eod_sent") != state.get("daily_date"):
-            send_eod_report(report_date=state.get("daily_date"))
-        state["daily_date"] = today_ny
-        state["daily_pnl"] = 0.0
-        state["daily_commissions"] = 0.0
-        state["daily_trades"] = 0
-        state["daily_wins"] = 0
-        state["daily_losses"] = 0
-        state["daily_guard_tripped"] = False
-        state["cooldown_cycles"] = 0
-        save_state()
-
-
-# ==========================================
-# التحقق من أوقات السوق وحارس الخسارة اليومي
-# ==========================================
-def is_market_open():
-    now_ny = datetime.now(NY_TZ)
-    if now_ny.weekday() >= 5:
-        return False
-    mins = now_ny.hour * 60 + now_ny.minute
-    return (9 * 60 + 30) <= mins < (16 * 60)
-
-
-def can_trade_now():
-    rp = get_risk_params()
-    if not state.get("running", False):
-        return False
-    if state.get("daily_guard_tripped", False):
-        return False
-    if state.get("daily_pnl", 0.0) <= -abs(MAX_DAILY_LOSS):
-        state["daily_guard_tripped"] = True
-        save_state()
-        send_telegram_text(f"🛡️ تم تفعيل حارس الخسارة اليومي عند {state['daily_pnl']:,.2f}$ — إيقاف فتح صفقات جديدة.")
-        return False
-    if state.get("daily_trades", 0) >= rp["max_daily_trades"]:
-        return False
-    if ENFORCE_MARKET_HOURS and not is_market_open():
-        if SIMULATION_MODE and ALLOW_SIM_AFTER_HOURS:
+            self.capital = float(data.get("capital", self.capital))
+            self.cash = float(data.get("cash", self.cash))
+            self.positions = int(data.get("positions", 0))
+            self.entry_price = float(data.get("entry_price", 0.0))
+            self.current_price = float(data.get("current_price", self.current_price))
+            self.last_indicators = data.get("last_indicators", {}) or {}
+            self.realized_pnl = float(data.get("realized_pnl", 0.0))
+            self.trade_history = data.get("trade_history", []) or []
+            self.is_trading_active = bool(data.get("is_trading_active", True))
+            self.last_update_id = data.get("last_update_id", None)
+            self.last_eod_report_date = data.get("last_eod_report_date", None)
+            self.daily_start_equity = float(data.get("daily_start_equity", self.get_equity()))
+            self.daily_date = data.get("daily_date", self.get_today_str())
+            self.daily_trades_count = int(data.get("daily_trades_count", 0))
+            self.effective_daily_cap = int(data.get("effective_daily_cap", BASE_MAX_DAILY_TRADES))
+            self.scale_level = int(data.get("scale_level", 0))
+            self.position_exposure_pct = float(data.get("position_exposure_pct", 0.0))
+            self.highest_price = float(data.get("highest_price", 0.0))
+            self.lowest_price = float(data.get("lowest_price", 0.0))
+            self.trailing_stop_price = float(data.get("trailing_stop_price", 0.0))
+            self.trailing_active = bool(data.get("trailing_active", False))
+            if data.get("macro_state"):
+                self.macro_state = data["macro_state"]
             return True
-        return False
-    return True
-
-
-# ==========================================
-# المؤشرات والفلاتر (EMA, RSI, ADX, Chop, Levels, Live Regime)
-# ==========================================
-def calc_ema(values, period):
-    if len(values) < period:
-        return values[-1] if values else 0.0
-    k = 2 / (period + 1)
-    ema = sum(values[:period]) / period
-    for v in values[period:]:
-        ema = v * k + ema * (1 - k)
-    return ema
-
-
-def calc_rsi(values, period=14):
-    if len(values) <= period:
-        return 50.0
-    gains, losses = [], []
-    for i in range(1, len(values)):
-        d = values[i] - values[i - 1]
-        gains.append(max(0.0, d))
-        losses.append(max(0.0, -d))
-    avg_g = sum(gains[-period:]) / period
-    avg_l = sum(losses[-period:]) / period
-    if avg_l == 0:
-        return 100.0 if avg_g > 0 else 50.0
-    rs = avg_g / avg_l
-    return round(100.0 - (100.0 / (1.0 + rs)), 2)
-
-
-def calc_adx_proxy(values, period=14):
-    if len(values) < period + 2:
-        return 0.0
-    moves = [abs(values[i] - values[i - 1]) for i in range(1, len(values))]
-    recent = moves[-period:]
-    avg_move = sum(recent) / period
-    net_move = abs(values[-1] - values[-1 - period])
-    if avg_move * period == 0:
-        return 0.0
-    efficiency = min(1.0, net_move / (avg_move * period))
-    return round(efficiency * 100.0, 2)
-
-
-def calc_chop_ratio(prices, window=10):
-    if len(prices) < window + 1:
-        return 1.0
-    seg = prices[-window:]
-    path = sum(abs(seg[i] - seg[i - 1]) for i in range(1, len(seg)))
-    net = abs(seg[-1] - seg[0])
-    if net <= 0.05:
-        return 10.0
-    return round(min(10.0, path / net), 2)
-
-
-def detect_live_regime(prices, ema9, ema21, adx, chop, min_adx, hero_zero=False):
-    """يكشف اتجاه السوق لحظياً بدون أي تحيز ثابت: BULLISH | BEARISH | CHOP"""
-    if len(prices) < 25:
-        return "CHOP"
-    spread = ema9 - ema21
-    min_spread = REGIME_MIN_EMA_SPREAD * (0.6 if hero_zero else 1.0)
-    chop_limit = REGIME_CHOP_CEILING * (1.15 if hero_zero else 1.0)
-
-    if chop > chop_limit or adx < min_adx:
-        return "CHOP"
-    if spread >= min_spread and prices[-1] >= ema21:
-        return "BULLISH"
-    if spread <= -min_spread and prices[-1] <= ema21:
-        return "BEARISH"
-    return "CHOP"
-
-
-def passes_level_filters(spx, opt_type):
-    if INVALIDATION_LEVEL is not None:
-        if opt_type == "CALL" and spx <= INVALIDATION_LEVEL:
+        except Exception as e:
+            logger.error("Failed to load state from %s: %s", STATE_FILE, e)
             return False
-        if opt_type == "PUT" and spx >= INVALIDATION_LEVEL:
-            return False
-    if opt_type == "CALL" and RESISTANCE_LEVEL is not None and spx > RESISTANCE_LEVEL:
-        return False
-    if opt_type == "PUT" and SUPPORT_LEVEL is not None and spx < SUPPORT_LEVEL:
-        return False
-    if PIVOT_LEVEL is not None:
-        if opt_type == "CALL" and spx < PIVOT_LEVEL - 2.0:
-            return False
-        if opt_type == "PUT" and spx > PIVOT_LEVEL + 2.0:
-            return False
-    return True
 
-
-# ==========================================
-# رسم بطاقة العقد (PNG Card) باستخدام Pillow
-# ==========================================
-def generate_trade_card(action, option_type, strike, qty, entry_price, current_price, spx_price, net_pnl, comm, note=""):
-    w, h = 900, 520
-    bg = (15, 23, 42)
-    card_bg = (30, 41, 59)
-    accent = (16, 185, 129) if net_pnl >= 0 else (239, 68, 68)
-    if action == "BUY":
-        accent = (59, 130, 246)
-
-    img = Image.new("RGB", (w, h), bg)
-    draw = ImageDraw.Draw(img)
-
-    draw.rounded_rectangle([24, 24, w - 24, h - 24], radius=24, fill=card_bg, outline=accent, width=4)
-
-    try:
-        font_lg = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 38)
-        font_md = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 26)
-        font_sm = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 22)
-    except Exception:
-        font_lg = ImageFont.load_default()
-        font_md = ImageFont.load_default()
-        font_sm = ImageFont.load_default()
-
-    mode_label = "SIMULATION" if SIMULATION_MODE else "LIVE"
-    draw.text((55, 52), f"IRIS ULTRA SNIPER  |  {action} {option_type}", fill=accent, font=font_lg)
-    draw.text((55, 108), f"Mode: {mode_label} ({RISK_PROFILE}) | SPX {strike} {option_type} x{qty}", fill=(226, 232, 240), font=font_md)
-
-    draw.line([(55, 160), (w - 55, 160)], fill=(71, 85, 105), width=2)
-
-    draw.text((55, 188), f"Entry Price:   ${entry_price:.2f}", fill=(241, 245, 249), font=font_md)
-    draw.text((55, 232), f"Current/Exit:  ${current_price:.2f}", fill=(241, 245, 249), font=font_md)
-    draw.text((55, 276), f"SPX Index:     {spx_price:.2f}", fill=(148, 163, 184), font=font_md)
-    draw.text((55, 320), f"Commission:    ${comm:.2f}", fill=(148, 163, 184), font=font_md)
-
-    pnl_sign = "+" if net_pnl >= 0 else ""
-    draw.text((480, 210), "Net PnL", fill=(148, 163, 184), font=font_md)
-    draw.text((480, 250), f"{pnl_sign}${net_pnl:.2f}", fill=accent, font=font_lg)
-
-    draw.line([(55, 390), (w - 55, 390)], fill=(71, 85, 105), width=2)
-    ts = datetime.now(RIYADH_TZ).strftime("%Y-%m-%d %H:%M:%S Riyadh")
-    draw.text((55, 415), f"Note: {note}", fill=(203, 213, 225), font=font_sm)
-    draw.text((55, 450), f"Cash: ${state['cash']:,.2f}   |   {ts}", fill=(148, 163, 184), font=font_sm)
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return buf
-
-
-# ==========================================
-# تيليغرام (رسائل + صور + أزرار تحكم)
-# ==========================================
-def get_keyboard():
-    return {
-        "keyboard": [
-            [{"text": "💰 الرصيد"}, {"text": "📊 الأرباح/الخسائر"}],
-            [{"text": "📈 الحالة"}, {"text": "🌙 ملخص اليوم"}],
-            [{"text": "▶️ تشغيل"}, {"text": "🛑 إيقاف الكل"}],
-        ],
-        "resize_keyboard": True,
-    }
-
-
-def send_telegram_text(text):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        logger.info(f"[TG TEXT] {text}")
-        return
-    try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        r = requests.post(
-            url,
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "reply_markup": get_keyboard()},
-            timeout=10,
-        )
-        if r.status_code != 200:
-            logger.error(f"Telegram sendMessage HTTP {r.status_code}: {r.text}")
-    except Exception as e:
-        logger.error(f"Telegram sendMessage error: {e}")
-
-
-def send_telegram_photo(png_buf, caption):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        logger.info(f"[TG PHOTO] {caption}")
-        return
-    try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
-        files = {"photo": ("trade_card.png", png_buf.getvalue(), "image/png")}
-        data = {
-            "chat_id": TELEGRAM_CHAT_ID,
-            "caption": caption,
-            "reply_markup": json.dumps(get_keyboard()),
+    def save_state(self):
+        state_dir = os.path.dirname(os.path.abspath(STATE_FILE))
+        os.makedirs(state_dir, exist_ok=True)
+        payload = {
+            "capital": self.capital,
+            "cash": self.cash,
+            "positions": self.positions,
+            "entry_price": self.entry_price,
+            "current_price": self.current_price,
+            "last_indicators": self.last_indicators,
+            "realized_pnl": self.realized_pnl,
+            "trade_history": self.trade_history,
+            "is_trading_active": self.is_trading_active,
+            "last_update_id": self.last_update_id,
+            "last_eod_report_date": self.last_eod_report_date,
+            "daily_start_equity": self.daily_start_equity,
+            "daily_date": self.daily_date,
+            "daily_trades_count": self.daily_trades_count,
+            "effective_daily_cap": self.effective_daily_cap,
+            "scale_level": self.scale_level,
+            "position_exposure_pct": self.position_exposure_pct,
+            "highest_price": self.highest_price,
+            "lowest_price": self.lowest_price,
+            "trailing_stop_price": self.trailing_stop_price,
+            "trailing_active": self.trailing_active,
+            "macro_state": self.macro_state,
+            "saved_at": self.get_now_eod().isoformat(),
         }
-        r = requests.post(url, data=data, files=files, timeout=15)
-        if r.status_code != 200:
-            logger.error(f"Telegram sendPhoto HTTP {r.status_code}: {r.text}")
-    except Exception as e:
-        logger.error(f"Telegram sendPhoto error: {e}")
-
-
-def send_eod_report(report_date=None):
-    rp = get_risk_params()
-    if report_date is None:
-        report_date = state.get("daily_date", datetime.now(NY_TZ).strftime("%Y-%m-%d"))
-    trades = state.get("daily_trades", 0)
-    wins = state.get("daily_wins", 0)
-    losses = state.get("daily_losses", 0)
-    win_rate = (wins / trades * 100.0) if trades > 0 else 0.0
-    dpnl = state.get("daily_pnl", 0.0)
-    comm = state.get("daily_commissions", 0.0)
-    sign = "+" if dpnl >= 0 else ""
-
-    msg = (
-        f"🌙 ملخص اليوم ({report_date})\n"
-        f"━━━━━━━━━━━━━━\n"
-        f"📌 صفقات اليوم: {trades}/{rp['max_daily_trades']} (ربح: {wins} | خسارة: {losses})\n"
-        f"🎯 نسبة النجاح: {win_rate:.1f}%\n"
-        f"💵 صافي اليوم: {sign}${dpnl:,.2f}\n"
-        f"🧾 العمولات: ${comm:,.2f}\n"
-        f"💰 الرصيد النقدي (Cash): ${state['cash']:,.2f}\n"
-        f"🛡️ النمط: {RISK_PROFILE} | الاتجاه اللحظي: {state.get('live_regime', 'CHOP')}\n"
-        f"حارس اليوم: {'مفعّل' if state.get('daily_guard_tripped') else 'آمن'}\n"
-        f"مصدر السعر: {state['data_feed_status']}"
-    )
-    send_telegram_text(msg)
-    state["last_eod_sent"] = report_date
-    save_state()
-
-
-# ==========================================
-# جلب سعر SPX
-# ==========================================
-def fetch_spx_price():
-    if DATA_SOURCE == "derayah" and DERAYAH_GATEWAY_URL and "localhost" not in DERAYAH_GATEWAY_URL:
         try:
-            url = f"{DERAYAH_GATEWAY_URL}/iserver/marketdata/snapshot"
-            r = requests.get(
-                url,
-                params={"conids": SPX_CONID, "fields": "31"},
-                verify=DERAYAH_VERIFY_SSL,
-                timeout=6,
-            )
-            if r.status_code == 200:
-                arr = r.json()
-                if isinstance(arr, list) and arr and "31" in arr[0]:
-                    price = float(str(arr[0]["31"]).replace("C", "").replace("H", ""))
-                    state["gateway_ok"] = True
-                    state["data_feed_status"] = "derayah_live"
-                    return price
-            state["gateway_ok"] = False
-            state["data_feed_status"] = f"gateway_http_{r.status_code}"
-        except Exception:
-            state["gateway_ok"] = False
-            state["data_feed_status"] = "gateway_unreachable"
-    else:
-        state["gateway_ok"] = False
-        state["data_feed_status"] = "no_feed_configured"
-
-    step = random.uniform(-MOCK_MAX_STEP_POINTS, MOCK_MAX_STEP_POINTS)
-    return round(max(1000.0, state["last_spx"] + step), 2)
-
-
-def calc_unrealized_pnl(pos, current_opt_price):
-    qty = pos["qty"]
-    entry = pos["entry_price"]
-    exit_est = max(0.05, current_opt_price - SLIPPAGE_USD)
-    gross = (current_opt_price - entry) * 100.0 * qty
-    round_comm = COMMISSION_PER_SIDE * 2 * qty
-    net = (exit_est - entry) * 100.0 * qty - round_comm
-    return round(gross, 2), round(net, 2), round(round_comm, 2)
-
-
-# ==========================================
-# حلقة التداول الرئيسية (تحليل لحظي + Pyramiding + Hero Zero)
-# ==========================================
-def trading_loop():
-    while True:
-        try:
-            rp = get_risk_params()
-            hero_zero = is_hero_zero_window()
-            mode_tag = "HERO_ZERO" if hero_zero else RISK_PROFILE
-
-            with state_lock:
-                check_daily_rollover()
-                spx = fetch_spx_price()
-                state["last_spx"] = spx
-                state["prices"].append(spx)
-                if len(state["prices"]) > 120:
-                    state["prices"] = state["prices"][-120:]
-
-                chop = calc_chop_ratio(state["prices"], window=10)
-                ema9 = calc_ema(state["prices"], 9)
-                ema21 = calc_ema(state["prices"], 21)
-                rsi = calc_rsi(state["prices"], RSI_PERIOD)
-                adx = calc_adx_proxy(state["prices"], ADX_PERIOD)
-
-                prev_regime = state.get("live_regime", "CHOP")
-                regime = detect_live_regime(state["prices"], ema9, ema21, adx, chop, rp["min_adx"], hero_zero)
-                state["live_regime"] = regime
-                if regime != prev_regime and len(state["prices"]) >= 25:
-                    logger.info(f"Live regime shift: {prev_regime} -> {regime} (ADX={adx}, Chop={chop})")
-
-                pos = state["position"]
-
-                if pos is not None:
-                    delta_spx = spx - pos["entry_spx"]
-                    if pos["type"] == "PUT":
-                        delta_spx = -delta_spx
-                    multiplier = 0.65 if hero_zero else 0.45
-                    cur_opt = round(max(0.10, pos["entry_price"] + delta_spx * multiplier), 2)
-                    pos["current_price"] = cur_opt
-                    pos["peak_price"] = max(pos.get("peak_price", cur_opt), cur_opt)
-
-                    _, net, round_comm = calc_unrealized_pnl(pos, cur_opt)
-                    pct = (cur_opt - pos["entry_price"]) / pos["entry_price"]
-                    peak_gain_pct = (pos["peak_price"] - pos["entry_price"]) / pos["entry_price"]
-                    held_sec = time.time() - pos["entry_ts"]
-
-                    # تعزيز ذكي (Pyramiding) فقط عندما يبقى الاتجاه اللحظي موافقاً للعقد
-                    regime_matches_pos = (pos["type"] == "CALL" and regime == "BULLISH") or (
-                        pos["type"] == "PUT" and regime == "BEARISH"
-                    )
-                    scale_step = pos.get("scale_step", 1)
-                    max_qty = rp["max_contracts"]
-                    scale_trigger = (SCALE_IN_TRIGGER_PCT * 0.65) if hero_zero else SCALE_IN_TRIGGER_PCT
-                    if (
-                        regime_matches_pos
-                        and pos["qty"] < max_qty
-                        and chop <= (MAX_CHOP_FOR_ENTRY if hero_zero else 2.8)
-                        and pct >= scale_trigger * scale_step
-                        and not state.get("daily_guard_tripped", False)
-                    ):
-                        add_qty = min(SCALE_IN_STEP_CONTRACTS, max_qty - pos["qty"])
-                        if add_qty > 0:
-                            old_qty = pos["qty"]
-                            new_qty = old_qty + add_qty
-                            pos["entry_price"] = round(
-                                ((pos["entry_price"] * old_qty) + (cur_opt * add_qty)) / new_qty, 2
-                            )
-                            pos["qty"] = new_qty
-                            pos["scale_step"] = scale_step + 1
-                            pos["entry_spx"] = spx
-                            pos["stop_price"] = max(pos.get("stop_price", 0.0), round(pos["entry_price"] * 0.94, 2))
-                            pos["trailing_active"] = True
-                            save_state()
-                            send_telegram_text(
-                                f"➕ تعزيز ({mode_tag} | {regime}) {pos['type']} {pos['strike']}\n"
-                                f"الكمية: {old_qty} → {new_qty} | متوسط: ${pos['entry_price']:.2f}"
-                            )
-
-                    # ملاحقة القمة
-                    trail_start = 0.12 if hero_zero else 0.20
-                    trail_gap = rp["trail_step_pct"] if hero_zero else max(rp["trail_step_pct"], 0.14)
-                    if peak_gain_pct >= trail_start or pct >= rp["fast_tp_pct"]:
-                        pos["trailing_active"] = True
-                        new_stop = round(pos["peak_price"] * (1.0 - trail_gap), 2)
-                        if new_stop > pos.get("stop_price", 0.0):
-                            pos["stop_price"] = new_stop
-
-                    close_reason = None
-                    min_hold = 15 if hero_zero else MIN_HOLD_SECONDS
-                    if pos.get("trailing_active") and cur_opt <= pos.get("stop_price", 0.0):
-                        close_reason = f"TRAILING ({mode_tag})"
-                    elif pct <= -rp["hard_sl_pct"] and held_sec >= min_hold:
-                        state["sl_breach_count"] = state.get("sl_breach_count", 0) + 1
-                        needed_bars = 1 if hero_zero else rp["sl_confirm_bars"]
-                        if state["sl_breach_count"] >= needed_bars:
-                            close_reason = f"HARD SL ({mode_tag})"
-                    else:
-                        state["sl_breach_count"] = 0
-
-                    if close_reason:
-                        state["cash"] = round(state["cash"] + net, 2)
-                        state["realized_pnl"] = round(state["realized_pnl"] + net, 2)
-                        state["daily_pnl"] = round(state["daily_pnl"] + net, 2)
-                        state["daily_commissions"] = round(state["daily_commissions"] + round_comm, 2)
-                        state["daily_trades"] += 1
-                        if net >= 0:
-                            state["daily_wins"] += 1
-                        else:
-                            state["daily_losses"] += 1
-                            if "HARD SL" in close_reason:
-                                state["cooldown_cycles"] = SL_COOLDOWN_CYCLES
-
-                        state["trade_history"].append({
-                            "date": state["daily_date"],
-                            "type": pos["type"],
-                            "strike": pos["strike"],
-                            "qty": pos["qty"],
-                            "entry": pos["entry_price"],
-                            "exit": cur_opt,
-                            "net_pnl": net,
-                            "comm": round_comm,
-                            "reason": close_reason,
-                        })
-                        if len(state["trade_history"]) > 200:
-                            state["trade_history"] = state["trade_history"][-200:]
-
-                        card = generate_trade_card(
-                            "SELL", pos["type"], pos["strike"], pos["qty"],
-                            pos["entry_price"], cur_opt, spx, net, round_comm,
-                            note=close_reason,
-                        )
-                        sign = "+" if net >= 0 else ""
-                        caption = (
-                            f"🔔 SELL {pos['type']} ({pos['strike']}) x{pos['qty']} | {close_reason}\n"
-                            f"Entry: ${pos['entry_price']:.2f} → Exit: ${cur_opt:.2f}\n"
-                            f"Net PnL: {sign}${net:.2f} | Comm: ${round_comm:.2f}\n"
-                            f"Cash: ${state['cash']:,.2f}"
-                        )
-                        send_telegram_photo(card, caption)
-                        state["position"] = None
-                        state["sl_breach_count"] = 0
-                        save_state()
-
-                elif can_trade_now() and len(state["prices"]) >= 25:
-                    if state.get("cooldown_cycles", 0) > 0:
-                        state["cooldown_cycles"] -= 1
-                        save_state()
-                    elif regime in ("BULLISH", "BEARISH"):
-                        prev_spx = state["prices"][-2]
-                        diff = abs(spx - prev_spx)
-                        opt_type = "CALL" if regime == "BULLISH" else "PUT"
-                        rsi_ok = (opt_type == "CALL" and rsi < RSI_OVERBOUGHT) or (opt_type == "PUT" and rsi > RSI_OVERSOLD)
-
-                        min_diff = 0.25 if hero_zero else 0.45
-                        min_ema_gap = 0.20 if hero_zero else 0.35
-
-                        if (
-                            chop <= MAX_CHOP_FOR_ENTRY
-                            and diff >= min_diff
-                            and abs(ema9 - ema21) >= min_ema_gap
-                            and adx >= rp["min_adx"]
-                            and rsi_ok
-                            and passes_level_filters(spx, opt_type)
-                        ):
-                            strike = int(round(spx))
-                            entry_price = 1.65 if hero_zero else 2.40
-                            qty = max(1, min(BASE_CONTRACTS, rp["max_contracts"]))
-                            state["position"] = {
-                                "type": opt_type,
-                                "strike": strike,
-                                "qty": qty,
-                                "scale_step": 1,
-                                "entry_price": entry_price,
-                                "current_price": entry_price,
-                                "peak_price": entry_price,
-                                "stop_price": round(entry_price * (1.0 - rp["hard_sl_pct"]), 2),
-                                "trailing_active": False,
-                                "entry_spx": spx,
-                                "entry_ts": time.time(),
-                            }
-                            state["sl_breach_count"] = 0
-                            save_state()
-
-                            card = generate_trade_card(
-                                "BUY", opt_type, strike, qty,
-                                entry_price, entry_price, spx, 0.0, COMMISSION_PER_SIDE * qty,
-                                note=f"{mode_tag} | {regime} | RSI {rsi} | ADX {adx} | Chop {chop}",
-                            )
-                            mode_txt = "محاكاة" if SIMULATION_MODE else "حقيقي"
-                            caption = (
-                                f"🚀 SPX {opt_type} BUY ({mode_txt} - {mode_tag})\n"
-                                f"العقد: {opt_type} {strike} x{qty} | الاتجاه اللحظي: {regime}\n"
-                                f"RSI: {rsi} | ADX: {adx} | سعر الدخول: ${entry_price:.2f} | SPX: {spx:.2f}"
-                            )
-                            send_telegram_photo(card, caption)
-
-                save_state()
+            fd, tmp_path = tempfile.mkstemp(dir=state_dir, suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, STATE_FILE)
         except Exception as e:
-            logger.error(f"Trading loop error: {e}")
-        time.sleep(15)
+            logger.error("Failed to save state to %s: %s", STATE_FILE, e)
 
+    def register_telegram_commands(self):
+        if TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+            return
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
+                json={"commands": BOT_COMMANDS},
+                timeout=5,
+            )
+        except Exception as e:
+            logger.error("Failed to register Telegram commands: %s", e)
 
-# ==========================================
-# استقبال أوامر وأزرار تيليغرام (Polling)
-# ==========================================
-def telegram_polling_loop():
-    if not TELEGRAM_BOT_TOKEN:
-        logger.warning("TELEGRAM_BOT_TOKEN is missing; polling disabled.")
-        return
-
-    try:
-        r = requests.get(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook",
-            params={"drop_pending_updates": False},
+    def fetch_derayah_spx_data(self):
+        if not DERAYAH_VERIFY_SSL:
+            import urllib3
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        resp = requests.get(
+            f"{DERAYAH_GATEWAY_URL}/iserver/marketdata/history",
+            params={"conid": SPX_CONID, "bar": DERAYAH_BAR_SIZE, "period": DERAYAH_HISTORY_PERIOD},
+            verify=DERAYAH_VERIFY_SSL,
             timeout=10,
         )
-        logger.info(f"deleteWebhook response: {r.status_code} {r.text}")
-    except Exception as e:
-        logger.error(f"deleteWebhook error: {e}")
+        resp.raise_for_status()
+        bars = resp.json().get("data", [])
+        if not bars or len(bars) < 22:
+            raise ValueError(f"Insufficient bars: {len(bars)}")
+        return pd.DataFrame({
+            "timestamp": pd.to_datetime([b["t"] for b in bars], unit="ms"),
+            "open": [float(b["o"]) for b in bars],
+            "high": [float(b["h"]) for b in bars],
+            "low": [float(b["l"]) for b in bars],
+            "close": [float(b["c"]) for b in bars],
+            "volume": [float(b.get("v", 0)) for b in bars],
+        })
 
-    logger.info("Telegram polling started.")
+    def fetch_spx_data(self):
+        if DATA_SOURCE == "derayah":
+            try:
+                return self.fetch_derayah_spx_data()
+            except Exception as e:
+                logger.warning("Derayah fetch failed (%s); falling back to mock.", e)
+        np.random.seed(int(time.time()) % 1000)
+        base_price = self.current_price or 5850.0
+        dates = pd.date_range(end=datetime.now(), periods=100, freq="5min")
+        prices = base_price * np.cumprod(1 + np.random.normal(0.0001, 0.0012, 100))
+        return pd.DataFrame({
+            "timestamp": dates,
+            "open": prices * (1 + np.random.normal(0, 0.0002, 100)),
+            "high": prices * (1 + abs(np.random.normal(0.0005, 0.0005, 100))),
+            "low": prices * (1 - abs(np.random.normal(0.0005, 0.0005, 100))),
+            "close": prices,
+            "volume": np.random.randint(10000, 500000, 100),
+        })
 
-    while True:
+    def calculate_indicators(self, df):
+        df["ema_9"] = df["close"].ewm(span=9, adjust=False).mean()
+        df["ema_21"] = df["close"].ewm(span=21, adjust=False).mean()
+        exp1 = df["close"].ewm(span=12, adjust=False).mean()
+        exp2 = df["close"].ewm(span=26, adjust=False).mean()
+        df["macd"] = exp1 - exp2
+        df["macd_signal"] = df["macd"].ewm(span=9, adjust=False).mean()
+        delta = df["close"].diff()
+        gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+        rs = gain / loss
+        df["rsi"] = 100 - (100 / (1 + rs))
+        df["support"] = df["low"].rolling(window=20).min()
+        df["resistance"] = df["high"].rolling(window=20).max()
+        prev_close = df["close"].shift(1)
+        tr = pd.concat([
+            (df["high"] - df["low"]).abs(),
+            (df["high"] - prev_close).abs(),
+            (df["low"] - prev_close).abs(),
+        ], axis=1).max(axis=1)
+        df["atr"] = tr.rolling(window=14).mean()
+        df["volume_avg_20"] = df["volume"].rolling(window=20).mean()
+        df["volume_ratio"] = df["volume"] / df["volume_avg_20"].replace(0, np.nan)
+        return df
+
+    def reset_position_tracking(self):
+        self.positions = 0
+        self.entry_price = 0.0
+        self.scale_level = 0
+        self.position_exposure_pct = 0.0
+        self.highest_price = 0.0
+        self.lowest_price = 0.0
+        self.trailing_stop_price = 0.0
+        self.trailing_active = False
+
+    def get_effective_daily_trade_cap(self, volume_ratio):
+        if volume_ratio and not np.isnan(volume_ratio) and volume_ratio >= HIGH_LIQUIDITY_VOLUME_RATIO:
+            return HIGH_LIQUIDITY_MAX_DAILY_TRADES
+        return BASE_MAX_DAILY_TRADES
+
+    def get_unrealized_pnl(self):
+        if self.positions == 0 or self.entry_price <= 0:
+            return 0.0, 0.0
+        pnl_pct = (self.current_price - self.entry_price) / self.entry_price * self.positions * 100
+        exposure = self.position_exposure_pct if self.position_exposure_pct > 0 else 1.0
+        return self.cash * exposure * (pnl_pct / 100.0), pnl_pct
+
+    def get_equity(self):
+        unrealized_usd, _ = self.get_unrealized_pnl()
+        return self.cash + unrealized_usd
+
+    def is_daily_risk_ok(self):
+        base_equity = self.daily_start_equity if self.daily_start_equity > 0 else self.capital
+        day_pnl_pct = (self.get_equity() - base_equity) / base_equity * 100.0
+        return day_pnl_pct > -MAX_DAILY_LOSS_PCT
+
+    def get_control_keyboard(self):
+        return {
+            "inline_keyboard": [
+                [{"text": "💰 الرصيد", "callback_data": "/balance"}, {"text": "📊 PnL", "callback_data": "/pnl"}],
+                [{"text": "📈 الحالة", "callback_data": "/status"}, {"text": "📰 الأخبار", "callback_data": "/macro"}],
+                [{"text": "🛑 إيقاف فوري", "callback_data": "/stop"}, {"text": "▶️ تشغيل", "callback_data": "/start"}],
+            ]
+        }
+
+    def send_telegram_alert(self, message, reply_markup=None):
+        if TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+            logger.info("[Telegram Mock]: %s", message)
+            return
         try:
-            url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
-            r = requests.get(
-                url,
-                params={"offset": state.get("last_update_offset", 0) + 1, "timeout": 20},
-                timeout=25,
+            requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                json={
+                    "chat_id": TELEGRAM_CHAT_ID,
+                    "text": message,
+                    "parse_mode": "Markdown",
+                    "reply_markup": reply_markup or self.get_control_keyboard(),
+                },
+                timeout=5,
             )
-            if r.status_code != 200:
-                logger.error(f"Telegram getUpdates HTTP {r.status_code}: {r.text}")
-                time.sleep(5)
-                continue
-
-            data = r.json()
-            if not data.get("ok", False):
-                logger.error(f"Telegram getUpdates not ok: {data}")
-                time.sleep(5)
-                continue
-
-            for upd in data.get("result", []):
-                upd_id = upd["update_id"]
-                with state_lock:
-                    state["last_update_offset"] = upd_id
-                    msg = upd.get("message") or upd.get("edited_message") or {}
-                    chat_id = str(msg.get("chat", {}).get("id", ""))
-                    text = (msg.get("text") or "").strip()
-
-                    if TELEGRAM_CHAT_ID and chat_id and chat_id != TELEGRAM_CHAT_ID:
-                        logger.warning(f"Ignored message from unauthorized chat_id={chat_id}")
-                        save_state()
-                        continue
-
-                    if text in ("💰 الرصيد", "/balance"):
-                        sign = "+" if state["realized_pnl"] >= 0 else ""
-                        send_telegram_text(
-                            f"💰 الرصيد الحالي للحساب\n"
-                            f"رأس المال المبدئي: ${state['initial_capital']:,.2f}\n"
-                            f"الرصيد النقدي (Cash): ${state['cash']:,.2f}\n"
-                            f"الأرباح المحققة الكلية: {sign}${state['realized_pnl']:,.2f}\n"
-                            f"صافي اليوم ({state['daily_date']}): ${state['daily_pnl']:,.2f}"
-                        )
-                    elif text in ("📊 الأرباح/الخسائر", "/pnl"):
-                        pos = state["position"]
-                        unr_txt = "لا توجد صفقة مفتوحة"
-                        if pos:
-                            gross, net, _ = calc_unrealized_pnl(pos, pos["current_price"])
-                            unr_txt = f"قبل الخصم: ${gross:+.2f} | صافي بعد العمولة/الانزلاق: ${net:+.2f}"
-                        send_telegram_text(
-                            f"📊 الأرباح والخسائر (PnL)\n"
-                            f"المحققة الكلية: ${state['realized_pnl']:+,.2f}\n"
-                            f"العائمة الآن: {unr_txt}"
-                        )
-                    elif text in ("📈 الحالة", "/status"):
-                        rp = get_risk_params()
-                        hero_txt = "مفعّل ⚡" if is_hero_zero_window() else "غير مفعّل"
-                        mkt = "مفتوح ✅" if is_market_open() else "مغلق 🌙"
-                        run = "نشط 🟢" if state["running"] else "متوقف 🔴"
-                        guard = "مفعّل 🛡️" if state.get("daily_guard_tripped") else "آمن"
-                        pos = state["position"]
-                        pos_txt = "لا توجد صفقة مفتوحة"
-                        if pos:
-                            gross, net, _ = calc_unrealized_pnl(pos, pos["current_price"])
-                            pos_txt = (
-                                f"{pos['type']} {pos['strike']} (x{pos['qty']}) | "
-                                f"الدخول: ${pos['entry_price']:.2f} | الحالي: ${pos['current_price']:.2f}\n"
-                                f"الربح الخام: ${gross:+.2f} | الصافي التقديري: ${net:+.2f}"
-                            )
-                        send_telegram_text(
-                            f"📈 حالة البوت\n"
-                            f"الحالة: {run} | السوق: {mkt}\n"
-                            f"النمط: {RISK_PROFILE} | الاتجاه اللحظي: {state.get('live_regime', 'CHOP')}\n"
-                            f"هيرو زيرو: {hero_txt} | حارس اليوم: {guard}\n"
-                            f"SPX: {state['last_spx']:.2f} | مصدر السعر: {state['data_feed_status']}\n"
-                            f"صفقات اليوم: {state['daily_trades']}/{rp['max_daily_trades']} (صافي: ${state['daily_pnl']:+.2f})\n"
-                            f"العقد: {pos_txt}"
-                        )
-                    elif text in ("🌙 ملخص اليوم", "/eod"):
-                        send_eod_report()
-                    elif text in ("▶️ تشغيل", "/start"):
-                        state["running"] = True
-                        state["daily_guard_tripped"] = False
-                        state["cooldown_cycles"] = 0
-                        save_state()
-                        send_telegram_text("▶️ تم تشغيل البوت وتصفير حارس اليوم والتهدئة.")
-                    elif text in ("🛑 إيقاف الكل", "/stop"):
-                        state["running"] = False
-                        save_state()
-                        send_telegram_text("🛑 تم إيقاف فتح الصفقات الجديدة.")
-                    save_state()
         except Exception as e:
-            logger.error(f"Telegram polling error: {e}")
-            time.sleep(3)
-        time.sleep(2)
+            logger.error("Telegram error: %s", e)
 
+    def cmd_macro(self):
+        self.macro_state = self.macro_analyzer.analyze(force=True)
+        m = self.macro_state
+        lines = "\n".join(f"• {h}" for h in m.get("headlines", [])) or "• لا توجد عناوين بارزة متاحة حالياً"
+        return (
+            "📰 *تحليل الأخبار والاتجاه الاقتصادي (SPX)*\n"
+            f"حالة السوق: *{m['regime']}*\n"
+            f"الدرجة: *{m['score']:+.2f}* | نافذة خبر خطير: *{'نعم' if m['near_high_impact_event'] else 'لا'}*\n"
+            f"السبب: {m['reason']}\n\n"
+            f"*أبرز العناوين/الأحداث:*\n{lines}"
+        )
 
-# ==========================================
-# إبقاء الخدمة مستيقظة (Keep-Alive Loop)
-# ==========================================
-def keep_alive_loop():
-    if not KEEP_ALIVE_ENABLED or not SELF_PING_URL:
-        return
-    ping_url = f"{SELF_PING_URL}/health"
-    time.sleep(30)
-    while True:
+    def cmd_status(self):
+        state = "نشط 🟢" if self.is_trading_active else "متوقف 🔴"
+        m = self.macro_state or {}
+        ind = self.last_indicators or {}
+        pnl_usd, pnl_pct = self.get_unrealized_pnl()
+        return (
+            "📊 *حالة السوق والصفقات (SPX)*\n"
+            f"حالة البوت: *{state}*\n"
+            f"اتجاه الأخبار/الاقتصاد: *{m.get('regime', 'محايد')}* ({m.get('score', 0):+.2f})\n"
+            f"السعر الحالي: *{self.current_price:.2f}* | RSI: *{ind.get('rsi', 0):.2f}*\n"
+            f"الربح/الخسارة العائمة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*"
+        )
+
+    def cmd_balance(self):
+        unrealized_usd, _ = self.get_unrealized_pnl()
+        return (
+            "💰 *الرصيد الحالي*\n"
+            f"النقد: *${self.cash:,.2f}* | القيمة: *${self.get_equity():,.2f}*\n"
+            f"محقق: *${self.realized_pnl:+,.2f}* | عائم: *${unrealized_usd:+,.2f}*"
+        )
+
+    def cmd_pnl(self):
+        unrealized_usd, unrealized_pct = self.get_unrealized_pnl()
+        total = self.realized_pnl + unrealized_usd
+        return f"📊 *PnL الكلي:* *${total:+,.2f}* (عائم: {unrealized_pct:+.2f}%)"
+
+    def cmd_forecast(self):
+        return f"📈 هدف الصفقة: *+{TAKE_PROFIT_PCT:.2f}%* | الصفقات المغلقة: *{len(self.trade_history)}*"
+
+    def cmd_start(self):
+        self.is_trading_active = True
+        return "▶️ تم تفعيل التداول التلقائي."
+
+    def cmd_stop(self):
+        self.is_trading_active = False
+        return "🛑 تم إيقاف التداول التلقائي."
+
+    def handle_command(self, raw_text):
+        cmd = (raw_text or "").strip().split()[0].lower().split("@")[0]
+        mapping = {
+            "/start": self.cmd_start,
+            "/status": self.cmd_status,
+            "/macro": self.cmd_macro,
+            "/balance": self.cmd_balance,
+            "/pnl": self.cmd_pnl,
+            "/forecast": self.cmd_forecast,
+            "/stop": self.cmd_stop,
+        }
+        fn = mapping.get(cmd)
+        if fn:
+            reply = fn()
+            self.save_state()
+            self.send_telegram_alert(reply)
+            return reply
+        return None
+
+    def poll_telegram_commands(self):
+        if TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+            return
+        params = {"timeout": 1}
+        if self.last_update_id is not None:
+            params["offset"] = self.last_update_id + 1
         try:
-            r = requests.get(ping_url, timeout=10)
-            logger.debug(f"Keep-alive ping {ping_url} -> {r.status_code}")
+            resp = requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates", params=params, timeout=5).json()
+            for upd in resp.get("result", []):
+                self.last_update_id = upd["update_id"]
+                if upd.get("callback_query"):
+                    data = upd["callback_query"].get("data", "")
+                    if data.startswith("/"):
+                        self.handle_command(data)
+                else:
+                    txt = upd.get("message", {}).get("text", "")
+                    if txt.startswith("/"):
+                        self.handle_command(txt)
         except Exception as e:
-            logger.warning(f"Keep-alive ping failed: {e}")
-        time.sleep(max(60, KEEP_ALIVE_INTERVAL_SEC))
+            logger.error("Telegram polling error: %s", e)
 
+    def run_strategy_cycle(self):
+        if ENABLE_MACRO_FILTER:
+            prev_regime = (self.macro_state or {}).get("regime")
+            self.macro_state = self.macro_analyzer.analyze(force=False)
+            new_regime = self.macro_state.get("regime")
+            if prev_regime and prev_regime != new_regime:
+                self.send_telegram_alert(
+                    f"🧭 *تغير حالة السوق الاقتصادية*\n"
+                    f"من *{prev_regime}* إلى *{new_regime}* ({self.macro_state.get('score', 0):+.2f})\n"
+                    f"السبب: {self.macro_state.get('reason', '')}"
+                )
+                self.save_state()
 
-# ==========================================
-# نقاط نهاية الويب (Render Health & Status)
-# ==========================================
-@app.route("/")
-def index():
-    return jsonify({
-        "service": "Iris Ultra Sniper Bot",
-        "ok": True,
-        "running": state["running"],
-        "risk_profile": RISK_PROFILE,
-        "live_regime": state.get("live_regime", "CHOP"),
-        "hero_zero_window": is_hero_zero_window(),
-        "market_open": is_market_open(),
-        "endpoints": ["/", "/health", "/status"],
-    })
+        df = self.calculate_indicators(self.fetch_spx_data())
+        latest, prev = df.iloc[-1], df.iloc[-2]
+        self.current_price = float(latest["close"])
+        rsi = float(latest["rsi"])
+        ema9, ema21 = float(latest["ema_9"]), float(latest["ema_21"])
+        macd, macd_signal = float(latest["macd"]), float(latest["macd_signal"])
+        volume_ratio = float(latest["volume_ratio"]) if not np.isnan(latest["volume_ratio"]) else 1.0
+        self.effective_daily_cap = self.get_effective_daily_trade_cap(volume_ratio)
 
+        self.last_indicators = {
+            "rsi": rsi, "ema_9": ema9, "ema_21": ema21,
+            "macd": macd, "macd_signal": macd_signal,
+            "volume_ratio": volume_ratio,
+            "support": float(latest["support"]), "resistance": float(latest["resistance"]),
+        }
 
-@app.route("/health")
-def health():
-    return jsonify({"ok": True, "running": state["running"], "market_open": is_market_open()})
+        if not self.is_trading_active:
+            return
 
+        macro = self.macro_state or {"bias": 0, "regime": "محايد", "near_high_impact_event": False}
+        if BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS and macro.get("near_high_impact_event"):
+            logger.info("Skipping new entry due to high-impact news window.")
+            return
 
-@app.route("/status")
-def status():
-    rp = get_risk_params()
-    return jsonify({
-        "running": state["running"],
-        "risk_profile": RISK_PROFILE,
-        "live_regime": state.get("live_regime", "CHOP"),
-        "hero_zero_window": is_hero_zero_window(),
-        "daily_guard_tripped": state.get("daily_guard_tripped", False),
-        "simulation_mode": SIMULATION_MODE,
-        "market_open": is_market_open(),
-        "data_feed_status": state["data_feed_status"],
-        "gateway_ok": state["gateway_ok"],
-        "cash": state["cash"],
-        "daily_date": state["daily_date"],
-        "daily_pnl": state["daily_pnl"],
-        "daily_trades": state["daily_trades"],
-        "max_daily_trades": rp["max_daily_trades"],
-        "has_open_position": state["position"] is not None,
-    })
+        if self.positions == 0:
+            if not self.is_daily_risk_ok() or self.daily_trades_count >= self.effective_daily_cap:
+                return
 
+            bull_cross = ema9 > ema21 and prev["ema_9"] <= prev["ema_21"]
+            bear_cross = ema9 < ema21 and prev["ema_9"] >= prev["ema_21"]
 
-# تشغيل الخيوط في الخلفية
-threading.Thread(target=trading_loop, daemon=True).start()
-threading.Thread(target=telegram_polling_loop, daemon=True).start()
-threading.Thread(target=keep_alive_loop, daemon=True).start()
+            # Require macro alignment when macro regime is clearly bullish/bearish; allow neutral only if RSI is strict
+            macro_allows_long = macro.get("bias", 0) >= 0
+            macro_allows_short = macro.get("bias", 0) <= 0
+
+            if bull_cross and macro_allows_long and RSI_LONG_MIN < rsi < RSI_LONG_MAX:
+                self.positions = 1
+                self.entry_price = self.current_price
+                self.position_exposure_pct = BASE_POSITION_PCT
+                self.daily_trades_count += 1
+                self.save_state()
+                self.send_telegram_alert(
+                    f"🚀 *SPX BUY* عند *{self.entry_price:.2f}* | حالة السوق: *{macro.get('regime')}*"
+                )
+            elif bear_cross and macro_allows_short and RSI_SHORT_MIN < rsi < RSI_SHORT_MAX:
+                self.positions = -1
+                self.entry_price = self.current_price
+                self.position_exposure_pct = BASE_POSITION_PCT
+                self.daily_trades_count += 1
+                self.save_state()
+                self.send_telegram_alert(
+                    f"📉 *SPX SHORT* عند *{self.entry_price:.2f}* | حالة السوق: *{macro.get('regime')}*"
+                )
+        else:
+            pnl_usd, pnl_pct = self.get_unrealized_pnl()
+            if pnl_pct >= TAKE_PROFIT_PCT or pnl_pct <= -STOP_LOSS_PCT:
+                self.cash += pnl_usd
+                self.realized_pnl += pnl_usd
+                self.trade_history.append({
+                    "entry": self.entry_price,
+                    "exit": self.current_price,
+                    "pnl_usd": pnl_usd,
+                    "pnl_pct": pnl_pct,
+                    "macro_regime": macro.get("regime"),
+                    "closed_at": self.get_now_eod().isoformat(),
+                })
+                self.reset_position_tracking()
+                self.save_state()
+                self.send_telegram_alert(f"🔔 إغلاق صفقة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*")
+
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+    bot = SPXSimulator(initial_capital=INITIAL_CAPITAL)
+    for _ in range(3):
+        bot.poll_telegram_commands()
+        bot.run_strategy_cycle()
+        time.sleep(POLL_INTERVAL_SECONDS)
