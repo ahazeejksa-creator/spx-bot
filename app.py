@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 SPX Momentum & Liquidity Trading Bot (Simulation Mode)
-Standalone Render Web Service + Background Loop + Macro Scenarios & High-Contrast Card Generator
+Standalone Render Web Service + Always-Alive Loop + Live Macro/Actuals Auto-Alert
 """
 import os
 import io
@@ -39,6 +39,10 @@ ARABIC_FONT_PATH = os.getenv("ARABIC_FONT_PATH", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID_HERE")
 
+# --- Keep-Alive (Optional) ---
+KEEPALIVE_PING_URL = os.getenv("KEEPALIVE_PING_URL", "").strip()
+KEEPALIVE_INTERVAL_SECONDS = int(os.getenv("KEEPALIVE_INTERVAL_SECONDS", "300"))
+
 # --- Capital & Strategy ---
 INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "100000.0"))
 TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0.75"))
@@ -57,12 +61,13 @@ HIGH_LIQUIDITY_MAX_DAILY_TRADES = int(os.getenv("HIGH_LIQUIDITY_MAX_DAILY_TRADES
 HIGH_LIQUIDITY_VOLUME_RATIO = float(os.getenv("HIGH_LIQUIDITY_VOLUME_RATIO", "1.3"))
 MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "2.5"))
 
-# --- Macro / News Sentiment Config ---
+# --- Macro / News Sentiment Config (Live Polling) ---
 ENABLE_MACRO_FILTER = os.getenv("ENABLE_MACRO_FILTER", "true").lower() == "true"
 BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS = os.getenv("BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS", "true").lower() == "true"
-NEWS_CACHE_TTL_SECONDS = int(os.getenv("NEWS_CACHE_TTL_SECONDS", "900"))
+NEWS_CACHE_TTL_SECONDS = int(os.getenv("NEWS_CACHE_TTL_SECONDS", "60"))
 NEWS_EVENT_BUFFER_MINUTES = int(os.getenv("NEWS_EVENT_BUFFER_MINUTES", "30"))
 SEND_MACRO_CARD_ON_COMMAND = os.getenv("SEND_MACRO_CARD_ON_COMMAND", "true").lower() == "true"
+AUTO_SEND_MACRO_ALERTS = os.getenv("AUTO_SEND_MACRO_ALERTS", "true").lower() == "true"
 NEWS_FEED_URLS = [
     u.strip()
     for u in os.getenv(
@@ -126,24 +131,64 @@ EVENT_PLAYBOOKS = {
         "bull_case": "بيانات متوازنة تدعم النمو دون إشعال التضخم.",
         "bear_case": "مفاجأة حادة في الأجور أو البطالة قد تسبب انعكاساً سريعاً.",
     },
+    "durable": {
+        "title_ar": "طلبات السلع المعمرة",
+        "impact": "على رادار المتابعة",
+        "bull_case": "تحسن الطلب دون ضغط تضخمي قد يدعم النشاط الصناعي.",
+        "bear_case": "تراجع حاد قد يعكس فتور الاستثمار وتقلب المؤشر.",
+    },
 }
 
 
-def build_event_scenario(title, time_label="16:30 KSA", impact_label="أولوية مرتفعة"):
+def build_event_scenario(
+    title,
+    time_label="16:30 KSA",
+    impact_label="أولوية مرتفعة",
+    actual="",
+    forecast="",
+    previous="",
+):
     low = (title or "").lower()
-    for key, play in EVENT_PLAYBOOKS.items():
-        if key in low or play["title_ar"].lower() in low:
-            return {
-                "title": play["title_ar"],
-                "time": time_label,
-                "impact": impact_label or play["impact"],
-                "bull_case": play["bull_case"],
-                "bear_case": play["bear_case"],
-            }
+    play = None
+    for key, item in EVENT_PLAYBOOKS.items():
+        if key in low or item["title_ar"].lower() in low:
+            play = item
+            break
+
+    lens_ar = "لا اتجاه واضح — يتضح الأثر مع حركة SPX وعوائد السندات بعد الخبر."
+    if actual and forecast:
+        try:
+            a_val = float("".join(ch for ch in actual if ch.isdigit() or ch in ".-"))
+            f_val = float("".join(ch for ch in forecast if ch.isdigit() or ch in ".-"))
+            if abs(a_val - f_val) < 1e-9:
+                lens_ar = "مطابق للتوقعات — ترقب حركة SPX والعوائد لتأكيد الاتجاه."
+            elif any(k in low for k in ("cpi", "pce", "inflation")):
+                lens_ar = "أقل من المتوقع (داعم مبدئياً)" if a_val < f_val else "أعلى من المتوقع (ضاغط مبدئياً)"
+            else:
+                lens_ar = "أفضل من المتوقع (داعم مبدئياً)" if a_val > f_val else "أضعف من المتوقع (ضاغط مبدئياً)"
+        except Exception:
+            pass
+
+    if play:
+        return {
+            "title": play["title_ar"],
+            "time": time_label,
+            "impact": impact_label or play["impact"],
+            "actual": actual or "-",
+            "forecast": forecast or "-",
+            "previous": previous or "-",
+            "lens": lens_ar,
+            "bull_case": play["bull_case"],
+            "bear_case": play["bear_case"],
+        }
     return {
         "title": title or "حدث اقتصادي أمريكي",
         "time": time_label,
         "impact": impact_label,
+        "actual": actual or "-",
+        "forecast": forecast or "-",
+        "previous": previous or "-",
+        "lens": lens_ar,
         "bull_case": "إيجابي على SPX إذا جاءت القراءة أفضل من التوقعات دون رفع العوائد.",
         "bear_case": "سلبي على SPX إذا جاءت القراءة أضعف أو أشعلت قلق التضخم/الفائدة.",
     }
@@ -198,11 +243,11 @@ def _wrap_text(text, max_chars=58):
 
 
 def render_macro_card_image(macro_state, now_str):
-    """Clean, high-contrast economic brief card with highlighted title, impact, scenarios, and bot brand."""
+    """Clean, high-contrast economic brief card with highlighted title, numbers, scenarios, and bot brand."""
     if not HAS_PIL:
         return None
     try:
-        width, height = 1080, 640
+        width, height = 1080, 660
         img = Image.new("RGB", (width, height), (10, 18, 34))
         draw = ImageDraw.Draw(img)
 
@@ -222,7 +267,6 @@ def render_macro_card_image(macro_state, now_str):
         )
 
         has_ar_shaping = _has_arabic_shaping()
-
         if regime == "إيجابي":
             regime_label, regime_color = ("إيجابي" if has_ar_shaping else "BULLISH"), (34, 197, 94)
         elif regime == "سلبي":
@@ -238,6 +282,7 @@ def render_macro_card_image(macro_state, now_str):
                 "مؤشر أسعار المستهلك CPI": "CPI Inflation Report",
                 "قرار الفائدة / الفيدرالي FOMC": "FOMC Rate Decision",
                 "الوظائف غير الزراعية NFP": "US Non-Farm Payrolls (NFP)",
+                "طلبات السلع المعمرة": "Durable Goods Orders",
             }
             card_title = title_map.get(raw_title, raw_title)
             card_impact = "HIGH PRIORITY" if macro_state.get("near_high_impact_event") else "ECONOMIC WATCH"
@@ -245,7 +290,7 @@ def render_macro_card_image(macro_state, now_str):
             bear_head = "BEARISH / NEGATIVE IMPACT"
             bull_txt = "Lower inflation / balanced growth eases yields and supports SPX upside."
             bear_txt = "Hotter inflation / sharp surprise lifts yields and pressures SPX."
-            note_txt = "Avoid impulsive entries inside the high-impact news window; wait for confirmation."
+            note_txt = f"Actual: {primary.get('actual','-')} | Forecast: {primary.get('forecast','-')} | Prev: {primary.get('previous','-')}"
         else:
             card_title = _format_ar_text(raw_title)
             card_impact = _format_ar_text(str(primary.get("impact", "أولوية مرتفعة")))
@@ -253,30 +298,28 @@ def render_macro_card_image(macro_state, now_str):
             bear_head = _format_ar_text("السيناريو السلبي (ضاغط على السوق)")
             bull_txt = _format_ar_text(str(primary.get("bull_case", "")))
             bear_txt = _format_ar_text(str(primary.get("bear_case", "")))
-            note_txt = _format_ar_text(str(macro_state.get("reason", "")))
+            note_txt = _format_ar_text(
+                f"الفعلي: {primary.get('actual','-')} | التقدير: {primary.get('forecast','-')} | السابق: {primary.get('previous','-')}"
+            )
 
-        # --- Header ---
         draw.rectangle([0, 0, width, 96], fill=(16, 29, 54))
         draw.rectangle([0, 92, width, 96], fill=regime_color)
         draw.text((42, 22), "ECONOMIC BRIEF  |  SPX MACRO RADAR", fill=(241, 245, 249), font=f_brand)
         draw.text((42, 54), f"{now_str}   |   Score: {score:+.2f}", fill=(148, 163, 184), font=f_sub)
 
-        # Regime pill on header right
         draw.rounded_rectangle([width - 220, 26, width - 42, 70], radius=22, fill=regime_color)
         draw.text((width - 190, 36), regime_label, fill=(10, 18, 34), font=f_badge)
 
-        # --- Highlight Event Card ---
         draw.rounded_rectangle([40, 122, width - 40, 260], radius=16, fill=(20, 36, 66), outline=(56, 189, 248), width=2)
         time_label = str(primary.get("time", "16:30 KSA"))
         draw.rounded_rectangle([64, 142, 232, 178], radius=10, fill=(14, 116, 144))
         draw.text((80, 149), time_label, fill=(248, 250, 252), font=f_badge)
 
-        draw.rounded_rectangle([248, 142, 490, 178], radius=10, fill=(180, 83, 9))
+        draw.rounded_rectangle([248, 142, 510, 178], radius=10, fill=(180, 83, 9))
         draw.text((266, 149), card_impact, fill=(255, 251, 235), font=f_badge)
 
         draw.text((64, 194), card_title, fill=(255, 255, 255), font=f_title)
 
-        # --- Bullish & Bearish Scenario Boxes ---
         box_top, box_bot = 284, 474
         mid_x = width // 2
 
@@ -296,16 +339,14 @@ def render_macro_card_image(macro_state, now_str):
             draw.text((mid_x + 36, y), line, fill=(226, 232, 240), font=f_body)
             y += 28
 
-        # --- Guard Note Bar ---
-        draw.rounded_rectangle([40, 496, width - 40, 554], radius=12, fill=(30, 41, 59), outline=(245, 158, 11), width=1)
-        draw.text((62, 514), note_txt[:96], fill=(253, 224, 71), font=f_sub)
+        draw.rounded_rectangle([40, 496, width - 40, 566], radius=12, fill=(30, 41, 59), outline=(245, 158, 11), width=1)
+        draw.text((62, 518), note_txt[:104], fill=(253, 224, 71), font=f_sub)
 
-        # --- Footer with Bot Brand ---
         draw.rectangle([0, height - 66, width, height], fill=(15, 23, 42))
         draw.line([(0, height - 66), (width, height - 66)], fill=(56, 189, 248), width=2)
         draw.rounded_rectangle([40, height - 52, 320, height - 14], radius=19, fill=(14, 165, 233))
         draw.text((62, height - 45), BOT_BRAND_NAME, fill=(10, 18, 34), font=f_badge)
-        draw.text((width - 330, height - 42), "SPX Automated News Guard", fill=(148, 163, 184), font=f_sub)
+        draw.text((width - 330, height - 42), "SPX Live News Guard", fill=(148, 163, 184), font=f_sub)
 
         buf = io.BytesIO()
         img.save(buf, format="PNG")
@@ -328,6 +369,7 @@ class MacroSentimentAnalyzer:
         "gdp": 1.0,
         "unemployment": 0.9,
         "core inflation": 1.2,
+        "durable": 0.8,
     }
     BULLISH_HINTS = (
         "cooling inflation", "lower than expected", "beats forecast", "stronger than expected",
@@ -338,7 +380,7 @@ class MacroSentimentAnalyzer:
         "rate hike", "tariff", "contraction", "recession", "surge in inflation", "selloff",
     )
 
-    def __init__(self, feed_urls, tz_name="Asia/Riyadh", ttl_seconds=900, buffer_minutes=30):
+    def __init__(self, feed_urls, tz_name="Asia/Riyadh", ttl_seconds=60, buffer_minutes=30):
         self.feed_urls = feed_urls
         self.tz = ZoneInfo(tz_name)
         self.ttl_seconds = ttl_seconds
@@ -357,17 +399,32 @@ class MacroSentimentAnalyzer:
                 continue
         return False, None
 
+    def _is_post_release_window(self, now_dt):
+        for raw in MANUAL_HIGH_IMPACT_TIMES:
+            try:
+                hh, mm = [int(x) for x in raw.split(":")[:2]]
+                ev_mins = hh * 60 + mm
+                now_mins = now_dt.hour * 60 + now_dt.minute
+                if 1 <= (now_mins - ev_mins) <= 10:
+                    return True, f"{raw} KSA"
+            except Exception:
+                continue
+        return False, None
+
     def _default_events_for_window(self, window_label):
         if "16:30" in window_label:
             return [
-                build_event_scenario("GDP", time_label=window_label, impact_label="أولوية مرتفعة"),
                 build_event_scenario("PCE", time_label=window_label, impact_label="أولوية مرتفعة"),
+                build_event_scenario("GDP", time_label=window_label, impact_label="أولوية مرتفعة"),
+                build_event_scenario("durable", time_label=window_label, impact_label="على رادار المتابعة"),
             ]
         return [build_event_scenario("بيانات اقتصادية أمريكية", time_label=window_label, impact_label="أولوية مرتفعة")]
 
     def _build_fallback_result(self, reason, now_dt=None, near_event=False, active_window=None, score=0.0):
         now_dt = now_dt or datetime.now(self.tz)
         events = self._default_events_for_window(active_window or "16:30 KSA") if near_event else []
+        post_release, post_win = self._is_post_release_window(now_dt)
+        digest = hashlib.sha256(f"{near_event}:{active_window}:{len(events)}".encode()).hexdigest()[:10]
         return {
             "regime": "محايد",
             "bias": 0,
@@ -375,9 +432,11 @@ class MacroSentimentAnalyzer:
             "reason": reason,
             "source": "fallback_playbook",
             "near_high_impact_event": bool(near_event),
-            "active_window": active_window,
+            "post_release_window": post_release,
+            "active_window": active_window or post_win,
             "events": events,
             "headlines": [f"{e['title']} ({e['time']}) — {e['impact']}" for e in events],
+            "digest": digest,
             "updated_at": now_dt.isoformat(),
         }
 
@@ -402,12 +461,14 @@ class MacroSentimentAnalyzer:
         except Exception:
             return None
 
-    def _numeric_surprise(self, title_low, forecast, previous):
-        f_val = self._to_float(forecast)
-        p_val = self._to_float(previous)
-        if f_val is None or p_val is None:
+    def _numeric_surprise(self, title_low, actual, forecast, previous):
+        ref = self._to_float(forecast)
+        if ref is None:
+            ref = self._to_float(previous)
+        a_val = self._to_float(actual)
+        if a_val is None or ref is None:
             return 0.0
-        diff = f_val - p_val
+        diff = a_val - ref
         if diff == 0:
             return 0.0
         if any(k in title_low for k in ("cpi", "pce", "inflation", "unemployment", "claims")):
@@ -428,6 +489,7 @@ class MacroSentimentAnalyzer:
 
             title = (ev.findtext("title") or "").strip()
             impact = (ev.findtext("impact") or "").strip().lower()
+            actual = (ev.findtext("actual") or "").strip()
             forecast = (ev.findtext("forecast") or "").strip()
             previous = (ev.findtext("previous") or "").strip()
             date_str = (ev.findtext("date") or "").strip()
@@ -447,10 +509,19 @@ class MacroSentimentAnalyzer:
                     near_event = True
                     active_window = local_time_label
 
-            score += self._numeric_surprise(t_low, forecast, previous) * weight
+            score += self._numeric_surprise(t_low, actual, forecast, previous) * weight
             if impact in ("high", "medium") and title:
                 prio = "أولوية مرتفعة" if impact == "high" else "أولوية متوسطة"
-                events.append(build_event_scenario(title, time_label=local_time_label, impact_label=prio))
+                events.append(
+                    build_event_scenario(
+                        title,
+                        time_label=local_time_label,
+                        impact_label=prio,
+                        actual=actual,
+                        forecast=forecast,
+                        previous=previous,
+                    )
+                )
 
         return score, near_event, active_window, events[:6]
 
@@ -482,10 +553,11 @@ class MacroSentimentAnalyzer:
 
         now_dt = datetime.now(self.tz)
         manual_near, manual_window = self._manual_event_window(now_dt)
+        post_release, post_win = self._is_post_release_window(now_dt)
 
         total_score = 0.0
         near_event = manual_near
-        active_window = manual_window
+        active_window = manual_window or post_win
         collected_events = []
         sources_ok = []
 
@@ -516,13 +588,13 @@ class MacroSentimentAnalyzer:
                 else "تعذر جلب تغذية حية؛ الاعتماد على سيناريوهات المخاطر"
             )
             res = self._build_fallback_result(
-                reason, now_dt=now_dt, near_event=manual_near, active_window=manual_window, score=0.0
+                reason, now_dt=now_dt, near_event=manual_near, active_window=active_window, score=0.0
             )
             self._cached_result = res
             self._cache_ts = now_mono
             return res
 
-        if not collected_events and near_event:
+        if not collected_events and (near_event or post_release):
             collected_events = self._default_events_for_window(active_window or "16:30 KSA")
 
         if near_event:
@@ -538,7 +610,8 @@ class MacroSentimentAnalyzer:
             regime, bias = "محايد", 0
             reason = "إشارة اقتصادية غير حاسمة أو تذبذب"
 
-        digest = hashlib.sha256(f"{regime}:{total_score:.2f}".encode()).hexdigest()[:8]
+        actuals_sig = "|".join(f"{e['title']}:{e.get('actual','')}" for e in collected_events[:5])
+        digest = hashlib.sha256(f"{regime}:{total_score:.2f}:{actuals_sig}".encode()).hexdigest()[:10]
         res = {
             "regime": regime,
             "bias": bias,
@@ -546,6 +619,7 @@ class MacroSentimentAnalyzer:
             "reason": reason,
             "source": ",".join(sources_ok),
             "near_high_impact_event": near_event,
+            "post_release_window": post_release,
             "active_window": active_window,
             "events": collected_events[:5],
             "headlines": [f"{e['title']} ({e['time']}) — {e['impact']}" for e in collected_events[:5]],
@@ -569,6 +643,7 @@ class SPXSimulator:
         self.trade_history = []
         self.is_trading_active = True
         self.last_update_id = None
+        self.last_macro_alert_key = None
         self.daily_start_equity = initial_capital
         self.daily_date = self.get_today_str()
         self.daily_trades_count = 0
@@ -589,8 +664,8 @@ class SPXSimulator:
 
         self.register_telegram_commands()
         self.send_telegram_alert(
-            f"🚀 *{BOT_BRAND_NAME} Started (Standalone Simulation)*\n"
-            f"وضع البيانات: *{DATA_SOURCE}* (بدون ربط دراية)\n"
+            f"🚀 *{BOT_BRAND_NAME} Started (Live Polling + Simulation)*\n"
+            f"وضع البيانات: *{DATA_SOURCE}* | تحديث الأخبار كل *{NEWS_CACHE_TTL_SECONDS}s*\n"
             f"حالة السوق الاقتصادية: *{self.macro_state['regime']}*\n"
             f"الرصيد النقدي: *${self.cash:,.2f}*"
         )
@@ -617,6 +692,7 @@ class SPXSimulator:
             self.trade_history = data.get("trade_history", []) or []
             self.is_trading_active = bool(data.get("is_trading_active", True))
             self.last_update_id = data.get("last_update_id", None)
+            self.last_macro_alert_key = data.get("last_macro_alert_key", None)
             self.daily_start_equity = float(data.get("daily_start_equity", self.get_equity()))
             self.daily_date = data.get("daily_date", self.get_today_str())
             self.daily_trades_count = int(data.get("daily_trades_count", 0))
@@ -642,6 +718,7 @@ class SPXSimulator:
             "trade_history": self.trade_history,
             "is_trading_active": self.is_trading_active,
             "last_update_id": self.last_update_id,
+            "last_macro_alert_key": self.last_macro_alert_key,
             "daily_start_equity": self.daily_start_equity,
             "daily_date": self.daily_date,
             "daily_trades_count": self.daily_trades_count,
@@ -786,15 +863,15 @@ class SPXSimulator:
             logger.error("Telegram photo error: %s", e)
             self.send_telegram_alert(caption, reply_markup=reply_markup)
 
-    def cmd_macro(self):
-        self.macro_state = self.macro_analyzer.analyze(force=True)
-        m = self.macro_state
+    def _format_macro_message(self, m, prefix=""):
         events = m.get("events") or []
         if events:
             blocks = []
             for ev in events[:3]:
                 blocks.append(
                     f"🔔 *{ev['title']}* ({ev['time']}) — _{ev['impact']}_\n"
+                    f"  • الفعلي: *{ev.get('actual','-')}* | التقدير: *{ev.get('forecast','-')}* | السابق: *{ev.get('previous','-')}*\n"
+                    f"  • عدسة SPX: {ev.get('lens','')}\n"
                     f"  • إيجابي: {ev['bull_case']}\n"
                     f"  • سلبي: {ev['bear_case']}"
                 )
@@ -802,14 +879,20 @@ class SPXSimulator:
         else:
             details = "• لا توجد أحداث بارزة مسجلة حالياً"
 
-        text = (
-            "📰 *تحليل الأخبار والاتجاه الاقتصادي (SPX)*\n"
+        header = f"{prefix}\n" if prefix else ""
+        return (
+            f"{header}📰 *تحليل الأخبار والاتجاه الاقتصادي (SPX)*\n"
             f"حالة السوق: *{m['regime']}* ({m['score']:+.2f})\n"
             f"نافذة خبر خطير: *{'نعم' if m['near_high_impact_event'] else 'لا'}*\n"
             f"السبب: {m['reason']}\n\n"
             f"{details}\n\n"
             f"_{BOT_BRAND_NAME}_"
         )
+
+    def cmd_macro(self):
+        self.macro_state = self.macro_analyzer.analyze(force=True)
+        m = self.macro_state
+        text = self._format_macro_message(m)
         if SEND_MACRO_CARD_ON_COMMAND:
             img = render_macro_card_image(m, self.get_now_eod().strftime("%Y-%m-%d %H:%M KSA"))
             if img:
@@ -817,6 +900,28 @@ class SPXSimulator:
                 return text
         self.send_telegram_alert(text)
         return text
+
+    def maybe_send_live_macro_alert(self):
+        if not AUTO_SEND_MACRO_ALERTS:
+            return
+        m = self.macro_state or {}
+        today = self.get_today_str()
+        window = m.get("active_window") or "live"
+        digest = m.get("digest") or "none"
+        should_alert = bool(m.get("post_release_window") or (m.get("events") and digest != (self.last_macro_alert_key or "").split("::")[-1]))
+        if not should_alert:
+            return
+        alert_key = f"{today}::{window}::{digest}"
+        if alert_key == self.last_macro_alert_key:
+            return
+        self.last_macro_alert_key = alert_key
+        text = self._format_macro_message(m, prefix="⚡ *تحديث أخبار مباشر (تلقائي)*")
+        img = render_macro_card_image(m, self.get_now_eod().strftime("%Y-%m-%d %H:%M KSA"))
+        if img:
+            self.send_telegram_photo(img, text)
+        else:
+            self.send_telegram_alert(text)
+        self.save_state()
 
     def cmd_status(self):
         state = "نشط 🟢" if self.is_trading_active else "متوقف 🔴"
@@ -924,6 +1029,7 @@ class SPXSimulator:
                     f"السبب: {self.macro_state.get('reason', '')}"
                 )
                 self.save_state()
+            self.maybe_send_live_macro_alert()
 
         df = self.calculate_indicators(self.fetch_spx_data())
         latest, prev = df.iloc[-1], df.iloc[-2]
@@ -982,32 +1088,36 @@ class SPXSimulator:
                 self.send_telegram_alert(f"🔔 إغلاق صفقة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*")
 
 
-# --- Flask Health Server + Background Worker ---
+# --- Flask Health Server + Self-Healing Background Worker ---
 app = Flask(__name__)
 bot_instance = None
-worker_started = False
+worker_thread = None
 worker_lock = threading.Lock()
+last_ping_ts = 0.0
 
 
 def background_loop():
-    global bot_instance
-    bot_instance = SPXSimulator(initial_capital=INITIAL_CAPITAL)
+    global bot_instance, last_ping_ts
+    if bot_instance is None:
+        bot_instance = SPXSimulator(initial_capital=INITIAL_CAPITAL)
     while True:
         try:
             bot_instance.poll_telegram_commands()
             bot_instance.run_strategy_cycle()
+            if KEEPALIVE_PING_URL and (time.monotonic() - last_ping_ts) >= KEEPALIVE_INTERVAL_SECONDS:
+                last_ping_ts = time.monotonic()
+                requests.get(KEEPALIVE_PING_URL, timeout=6)
         except Exception as e:
             logger.exception("Unhandled error in background loop: %s", e)
         time.sleep(max(3, POLL_INTERVAL_SECONDS))
 
 
 def ensure_worker_started():
-    global worker_started
+    global worker_thread
     with worker_lock:
-        if not worker_started:
-            t = threading.Thread(target=background_loop, name="spx-worker", daemon=True)
-            t.start()
-            worker_started = True
+        if worker_thread is None or not worker_thread.is_alive():
+            worker_thread = threading.Thread(target=background_loop, name="spx-worker", daemon=True)
+            worker_thread.start()
 
 
 @app.route("/")
@@ -1016,6 +1126,12 @@ def health():
     ensure_worker_started()
     regime = bot_instance.macro_state.get("regime") if bot_instance else "initializing"
     return jsonify({"status": "ok", "data_source": DATA_SOURCE, "macro_regime": regime}), 200
+
+
+@app.route("/macro-json")
+def macro_json():
+    ensure_worker_started()
+    return jsonify(bot_instance.macro_state if bot_instance else {}), 200
 
 
 if __name__ == "__main__":
