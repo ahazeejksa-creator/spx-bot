@@ -29,6 +29,10 @@ except Exception:
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger("SPXMomentumBot")
 
+# --- Currency & Commission Constants ---
+USD_TO_SAR = float(os.getenv("USD_TO_SAR", "3.75"))
+COMMISSION_RATE = float(os.getenv("COMMISSION_RATE", "0.05"))
+
 # --- Paths & Timezone ---
 STATE_FILE = os.getenv("STATE_FILE", "/tmp/spx_bot_state.json")
 EOD_TIMEZONE = os.getenv("EOD_TIMEZONE", "Asia/Riyadh")
@@ -59,6 +63,14 @@ OPTION_LEVERAGE = float(os.getenv("OPTION_LEVERAGE", "18.0"))
 EXIT_TARGET_CONTRACT_PCT = float(os.getenv("EXIT_TARGET_CONTRACT_PCT", "25.0"))
 EXIT_STOP_CONTRACT_PCT = float(os.getenv("EXIT_STOP_CONTRACT_PCT", "22.0"))
 
+# --- Multi-Contract Scaling (Pyramid on confirmed trend) ---
+ENABLE_MULTI_CONTRACT_SCALING = os.getenv("ENABLE_MULTI_CONTRACT_SCALING", "true").lower() == "true"
+MAX_TOTAL_CONTRACTS = int(os.getenv("MAX_TOTAL_CONTRACTS", "5"))
+PYRAMID_STEP_1_PCT = float(os.getenv("PYRAMID_STEP_1_PCT", "0.40"))   # +0.40% تحرك لصالح الصفقة
+PYRAMID_STEP_1_ADD = int(os.getenv("PYRAMID_STEP_1_ADD", "1"))
+PYRAMID_STEP_2_PCT = float(os.getenv("PYRAMID_STEP_2_PCT", "0.90"))   # +0.90% تحرك لصالح الصفقة
+PYRAMID_STEP_2_ADD = int(os.getenv("PYRAMID_STEP_2_ADD", "2"))
+
 # --- Market Hours & Direction Guards ---
 MARKET_HOURS_ONLY = os.getenv("MARKET_HOURS_ONLY", "true").lower() == "true"
 DIRECTION_MODE = os.getenv("DIRECTION_MODE", "long_only").lower()  # "long_only" | "both" | "short_only"
@@ -81,7 +93,7 @@ MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "2.5"))
 # --- Macro / News Sentiment Config (Live Polling) ---
 ENABLE_MACRO_FILTER = os.getenv("ENABLE_MACRO_FILTER", "true").lower() == "true"
 BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS = os.getenv("BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS", "true").lower() == "true"
-NEWS_CACHE_TTL_SECONDS = int(os.getenv("NEWS_CACHE_TTL_SECONDS", "60"))
+NEWS_CACHE_TTL_SECONDS = int(os.getenv("NEWS_CACHE_TTL_SECONDS", "1800"))
 NEWS_EVENT_BUFFER_MINUTES = int(os.getenv("NEWS_EVENT_BUFFER_MINUTES", "20"))
 SEND_MACRO_CARD_ON_COMMAND = os.getenv("SEND_MACRO_CARD_ON_COMMAND", "true").lower() == "true"
 AUTO_SEND_MACRO_ALERTS = os.getenv("AUTO_SEND_MACRO_ALERTS", "true").lower() == "true"
@@ -113,7 +125,7 @@ BOT_COMMANDS = [
     {"command": "status", "description": "عرض حالة السوق والصفقات المفتوحة"},
     {"command": "macro", "description": "عرض تحليل الأخبار والاتجاه الاقتصادي"},
     {"command": "balance", "description": "عرض الرصيد الحالي للحساب"},
-    {"command": "pnl", "description": "حساب مجموع الأرباح والخسائر الحالية"},
+    {"command": "pnl", "description": "حساب مجموع الأرباح والخسائر والعمولة (USD/SAR)"},
     {"command": "forecast", "description": "عرض توقع الربح للصفقة والحساب"},
     {"command": "stop", "description": "إيقاف جميع الصفقات فوراً وإيقاف التداول"},
 ]
@@ -156,6 +168,10 @@ EVENT_PLAYBOOKS = {
         "bear_case": "تراجع حاد قد يعكس فتور الاستثمار وتقلب المؤشر.",
     },
 }
+
+
+def to_sar(usd_amount):
+    return round(float(usd_amount) * USD_TO_SAR, 2)
 
 
 def sample_contract_price():
@@ -392,10 +408,12 @@ def render_trade_card_image(
     regime="محايد",
     mode_label="MOCK",
     now_str="",
+    contracts_qty=None,
 ):
     if not HAS_PIL:
         return None
     try:
+        qty = int(contracts_qty if contracts_qty is not None else OPTION_CONTRACTS)
         width, height = 1040, 520
         is_close = exit_price is not None and pnl_usd is not None
         if is_close:
@@ -430,27 +448,27 @@ def render_trade_card_image(
         draw.rounded_rectangle([38, 122, 505, 265], radius=14, fill=box_bg, outline=accent, width=2)
         draw.text((62, 144), "ENTRY (سعر المؤشر / العقد)", fill=(148, 163, 184), font=f_sub)
         draw.text((62, 184), f"{float(entry_price):,.2f}", fill=(255, 255, 255), font=f_big)
-        draw.text((62, 224), f"Contract: ${float(entry_contract_px):.2f} x{OPTION_CONTRACTS}", fill=accent, font=f_badge)
+        draw.text((62, 224), f"Contract: ${float(entry_contract_px):.2f} x{qty}", fill=accent, font=f_badge)
 
         draw.rounded_rectangle([535, 122, width - 38, 265], radius=14, fill=box_bg, outline=accent, width=2)
         if is_close:
             ex_c = float(exit_contract_px if exit_contract_px is not None else entry_contract_px)
             draw.text((560, 144), "EXIT (سعر المؤشر / العقد)", fill=(148, 163, 184), font=f_sub)
             draw.text((560, 184), f"{float(exit_price):,.2f}", fill=(255, 255, 255), font=f_big)
-            draw.text((560, 224), f"Contract: ${ex_c:.2f} x{OPTION_CONTRACTS}", fill=accent, font=f_badge)
+            draw.text((560, 224), f"Contract: ${ex_c:.2f} x{qty}", fill=accent, font=f_badge)
         else:
             draw.text((560, 144), "CONTRACT / REGIME", fill=(148, 163, 184), font=f_sub)
-            draw.text((560, 188), f"${float(entry_contract_px):.2f} x{OPTION_CONTRACTS} | {regime}", fill=(255, 255, 255), font=f_badge)
+            draw.text((560, 188), f"${float(entry_contract_px):.2f} x{qty} | {regime}", fill=(255, 255, 255), font=f_badge)
 
         draw.rounded_rectangle([38, 292, width - 38, 412], radius=14, fill=(18, 30, 52), outline=accent, width=2)
         if is_close:
             pct_str = f"{float(pnl_pct):+.2f}%" if pnl_pct is not None else ""
             draw.text((64, 315), f"P&L: {float(pnl_usd):+,.2f} USD  ({pct_str})", fill=accent, font=f_big)
-            note = f"Cost: ${float(entry_contract_px)*OPTION_CONTRACTS*OPTION_MULTIPLIER:,.0f}  |  Regime: {regime}"
+            note = f"Cost: ${float(entry_contract_px)*qty*OPTION_MULTIPLIER:,.0f}  |  Regime: {regime}"
             draw.text((64, 366), note, fill=(148, 163, 184), font=f_sub)
         else:
             draw.text((64, 318), f"Target: +{EXIT_TARGET_CONTRACT_PCT:.0f}%  |  Stop: -{EXIT_STOP_CONTRACT_PCT:.0f}%", fill=(226, 232, 240), font=f_big)
-            draw.text((64, 368), f"Contract Cost: ${float(entry_contract_px)*OPTION_CONTRACTS*OPTION_MULTIPLIER:,.0f} | {regime}", fill=(148, 163, 184), font=f_sub)
+            draw.text((64, 368), f"Contract Cost: ${float(entry_contract_px)*qty*OPTION_MULTIPLIER:,.0f} | {regime}", fill=(148, 163, 184), font=f_sub)
 
         draw.rectangle([0, height - 64, width, height], fill=(15, 23, 42))
         draw.rounded_rectangle([38, height - 50, 310, height - 14], radius=18, fill=(14, 165, 233))
@@ -481,7 +499,7 @@ class MacroSentimentAnalyzer:
         "rate hike", "tariff", "contraction", "recession", "surge in inflation", "selloff",
     )
 
-    def __init__(self, feed_urls, tz_name="Asia/Riyadh", ttl_seconds=60, buffer_minutes=20):
+    def __init__(self, feed_urls, tz_name="Asia/Riyadh", ttl_seconds=1800, buffer_minutes=20):
         self.feed_urls = feed_urls
         self.tz = ZoneInfo(tz_name)
         self.ttl_seconds = ttl_seconds
@@ -648,6 +666,14 @@ class MacroSentimentAnalyzer:
                 logger.warning("Macro feed fetch failed (%s): %s", url, e)
 
         if not sources_ok:
+            if self._cache_ts > 0 and self._cached_result:
+                cached = dict(self._cached_result)
+                cached["near_high_impact_event"] = bool(manual_near)
+                cached["post_release_window"] = bool(post_release)
+                cached["active_window"] = active_window or cached.get("active_window")
+                cached["updated_at"] = now_dt.isoformat()
+                self._cache_ts = now_mono
+                return cached
             reason = f"نافذة خبر عالي التأثير ({manual_window}) — تجنب التذبذب" if manual_near else "تعذر جلب تغذية حية؛ الاعتماد على سيناريوهات المخاطر"
             res = self._build_fallback_result(reason, now_dt, manual_near, active_window, 0.0)
             self._cached_result, self._cache_ts = res, now_mono
@@ -686,9 +712,16 @@ class SPXSimulator:
         self.positions = 0
         self.entry_price = 0.0
         self.entry_contract_price = 0.0
+        self.position_legs = []  # [{"entry_spot": ..., "contract_price": ..., "contracts": ..., "step": ...}]
+        self.applied_pyramid_steps = []
         self.current_price = MOCK_INITIAL_SPX
         self.last_indicators = {}
         self.realized_pnl = 0.0
+        self.gross_profit_usd = 0.0
+        self.gross_loss_usd = 0.0
+        self.wins_count = 0
+        self.losses_count = 0
+        self.documented_cost_usd = 0.0
         self.trade_history = []
         self.is_trading_active = True
         self.last_update_id = None
@@ -711,10 +744,10 @@ class SPXSimulator:
 
         self.register_telegram_commands()
         self.send_telegram_alert(
-            f"🚀 *{BOT_BRAND_NAME} Started (Dynamic Contract Pricing)*\n"
+            f"🚀 *{BOT_BRAND_NAME} Started (Dynamic Contract Pricing + Multi-Contract)*\n"
             f"وضع البيانات: *{DATA_SOURCE.upper()}* | الاتجاه: *{DIRECTION_MODE}*\n"
-            f"نطاق العقد: *${OPTION_CONTRACT_MIN:.2f} – ${OPTION_CONTRACT_MAX:.2f}* × *{OPTION_CONTRACTS}*\n"
-            f"الرصيد النقدي: *${self.cash:,.2f}*"
+            f"نطاق العقد: *${OPTION_CONTRACT_MIN:.2f} – ${OPTION_CONTRACT_MAX:.2f}* | السقف: *{MAX_TOTAL_CONTRACTS}*\n"
+            f"الرصيد النقدي: *${self.cash:,.2f}* ({to_sar(self.cash):,.2f} ر.س)"
         )
 
     def get_now_eod(self):
@@ -732,6 +765,19 @@ class SPXSimulator:
         minutes_now = now_ny.hour * 60 + now_ny.minute
         return (9 * 60 + 30) <= minutes_now <= (16 * 60)
 
+    def get_open_contracts_count(self):
+        if self.position_legs:
+            return sum(int(leg.get("contracts", 0)) for leg in self.position_legs)
+        return OPTION_CONTRACTS if self.positions != 0 else 0
+
+    def get_open_cost_usd(self):
+        if self.position_legs:
+            return sum(
+                float(leg.get("contract_price", 0.0)) * int(leg.get("contracts", 0)) * OPTION_MULTIPLIER
+                for leg in self.position_legs
+            )
+        return self.entry_contract_price * OPTION_CONTRACTS * OPTION_MULTIPLIER if self.positions != 0 else 0.0
+
     def load_state(self):
         if not os.path.exists(STATE_FILE):
             return False
@@ -743,10 +789,28 @@ class SPXSimulator:
             self.positions = int(data.get("positions", 0))
             self.entry_price = float(data.get("entry_price", 0.0))
             self.entry_contract_price = float(data.get("entry_contract_price", 0.0))
+            self.position_legs = data.get("position_legs", []) or []
+            self.applied_pyramid_steps = data.get("applied_pyramid_steps", []) or []
             self.current_price = float(data.get("current_price", self.current_price))
             self.last_indicators = data.get("last_indicators", {}) or {}
             self.realized_pnl = float(data.get("realized_pnl", 0.0))
             self.trade_history = data.get("trade_history", []) or []
+
+            # استعادة إحصاءات الربح/الخسارة/النجاح/التكلفة
+            self.wins_count = int(data.get("wins_count", sum(1 for t in self.trade_history if float(t.get("pnl_usd", 0)) >= 0)))
+            self.losses_count = int(data.get("losses_count", sum(1 for t in self.trade_history if float(t.get("pnl_usd", 0)) < 0)))
+            self.gross_profit_usd = float(data.get("gross_profit_usd", sum(float(t.get("pnl_usd", 0)) for t in self.trade_history if float(t.get("pnl_usd", 0)) >= 0)))
+            self.gross_loss_usd = float(data.get("gross_loss_usd", sum(abs(float(t.get("pnl_usd", 0))) for t in self.trade_history if float(t.get("pnl_usd", 0)) < 0)))
+            self.documented_cost_usd = float(data.get("documented_cost_usd", 0.0))
+
+            if self.positions != 0 and not self.position_legs and self.entry_contract_price > 0:
+                self.position_legs = [{
+                    "entry_spot": self.entry_price,
+                    "contract_price": self.entry_contract_price,
+                    "contracts": OPTION_CONTRACTS,
+                    "step": "base",
+                }]
+
             self.is_trading_active = bool(data.get("is_trading_active", True))
             self.last_update_id = data.get("last_update_id", None)
             self.last_macro_alert_key = data.get("last_macro_alert_key", None)
@@ -761,6 +825,40 @@ class SPXSimulator:
             logger.error("Failed to load state: %s", e)
             return False
 
+    def build_performance_summary(self):
+        unrealized_usd, _ = self.get_unrealized_pnl()
+        total_trades = self.wins_count + self.losses_count
+        win_rate_pct = (self.wins_count / total_trades * 100.0) if total_trades > 0 else 0.0
+        net_realized_usd = self.gross_profit_usd - self.gross_loss_usd
+        commission_usd = max(net_realized_usd, 0.0) * COMMISSION_RATE
+        net_after_fee_usd = net_realized_usd - commission_usd
+        total_with_unrealized_usd = net_after_fee_usd + unrealized_usd
+
+        return {
+            "usd_to_sar": USD_TO_SAR,
+            "commission_rate": COMMISSION_RATE,
+            "total_trades": total_trades,
+            "wins": self.wins_count,
+            "losses": self.losses_count,
+            "win_rate_pct": round(win_rate_pct, 2),
+            "documented_cost_usd": round(self.documented_cost_usd, 2),
+            "documented_cost_sar": to_sar(self.documented_cost_usd),
+            "gross_profit_usd": round(self.gross_profit_usd, 2),
+            "gross_profit_sar": to_sar(self.gross_profit_usd),
+            "gross_loss_usd": round(-self.gross_loss_usd, 2),
+            "gross_loss_sar": to_sar(-self.gross_loss_usd),
+            "net_before_fee_usd": round(net_realized_usd, 2),
+            "net_before_fee_sar": to_sar(net_realized_usd),
+            "commission_5pct_usd": round(-commission_usd, 2),
+            "commission_5pct_sar": to_sar(-commission_usd),
+            "net_after_fee_usd": round(net_after_fee_usd, 2),
+            "net_after_fee_sar": to_sar(net_after_fee_usd),
+            "unrealized_usd": round(unrealized_usd, 2),
+            "unrealized_sar": to_sar(unrealized_usd),
+            "total_with_unrealized_usd": round(total_with_unrealized_usd, 2),
+            "total_with_unrealized_sar": to_sar(total_with_unrealized_usd),
+        }
+
     def save_state(self):
         with self._state_lock:
             state_dir = os.path.dirname(os.path.abspath(STATE_FILE))
@@ -768,8 +866,13 @@ class SPXSimulator:
             payload = {
                 "capital": self.capital, "cash": self.cash, "positions": self.positions,
                 "entry_price": self.entry_price, "entry_contract_price": self.entry_contract_price,
+                "position_legs": self.position_legs, "applied_pyramid_steps": self.applied_pyramid_steps,
                 "current_price": self.current_price,
                 "last_indicators": self.last_indicators, "realized_pnl": self.realized_pnl,
+                "gross_profit_usd": self.gross_profit_usd, "gross_loss_usd": self.gross_loss_usd,
+                "wins_count": self.wins_count, "losses_count": self.losses_count,
+                "documented_cost_usd": self.documented_cost_usd,
+                "performance_summary": self.build_performance_summary(),
                 "trade_history": self.trade_history, "is_trading_active": self.is_trading_active,
                 "last_update_id": self.last_update_id, "last_macro_alert_key": self.last_macro_alert_key,
                 "daily_start_equity": self.daily_start_equity, "daily_date": self.daily_date,
@@ -849,13 +952,37 @@ class SPXSimulator:
     def compute_contract_pnl(self):
         if self.positions == 0 or self.entry_price <= 0:
             return 0.0, 0.0, 0.0, 0.0
-        entry_c = self.entry_contract_price if self.entry_contract_price > 0 else sample_contract_price()
-        spx_pct = (self.current_price - self.entry_price) / self.entry_price * self.positions * 100.0
-        contract_pct = spx_pct * OPTION_LEVERAGE
-        exit_c = max(0.05, round(entry_c * (1.0 + contract_pct / 100.0), 2))
-        pnl_usd = (exit_c - entry_c) * OPTION_CONTRACTS * OPTION_MULTIPLIER
-        pnl_pct = ((exit_c - entry_c) / entry_c) * 100.0
-        return pnl_usd, pnl_pct, entry_c, exit_c
+        legs = self.position_legs or [{
+            "entry_spot": self.entry_price,
+            "contract_price": self.entry_contract_price if self.entry_contract_price > 0 else sample_contract_price(),
+            "contracts": OPTION_CONTRACTS,
+            "step": "base",
+        }]
+        total_pnl_usd = 0.0
+        total_cost_usd = 0.0
+        weighted_entry_c = 0.0
+        weighted_exit_c = 0.0
+        total_qty = 0
+
+        for leg in legs:
+            qty = int(leg.get("contracts", 1))
+            entry_c = float(leg.get("contract_price", sample_contract_price()))
+            entry_spot = float(leg.get("entry_spot", self.entry_price))
+            spx_pct = (self.current_price - entry_spot) / max(entry_spot, 1e-6) * self.positions * 100.0
+            contract_pct = spx_pct * OPTION_LEVERAGE
+            exit_c = max(0.05, round(entry_c * (1.0 + contract_pct / 100.0), 2))
+            leg_cost = entry_c * qty * OPTION_MULTIPLIER
+            leg_pnl = (exit_c - entry_c) * qty * OPTION_MULTIPLIER
+            total_cost_usd += leg_cost
+            total_pnl_usd += leg_pnl
+            weighted_entry_c += entry_c * qty
+            weighted_exit_c += exit_c * qty
+            total_qty += qty
+
+        avg_entry_c = (weighted_entry_c / total_qty) if total_qty else 0.0
+        avg_exit_c = (weighted_exit_c / total_qty) if total_qty else 0.0
+        pnl_pct = (total_pnl_usd / total_cost_usd * 100.0) if total_cost_usd > 0 else 0.0
+        return total_pnl_usd, pnl_pct, round(avg_entry_c, 2), round(avg_exit_c, 2)
 
     def get_unrealized_pnl(self):
         pnl_usd, pnl_pct, _, _ = self.compute_contract_pnl()
@@ -936,7 +1063,7 @@ class SPXSimulator:
         )
 
     def cmd_macro(self):
-        self.macro_state = self.macro_analyzer.analyze(force=True)
+        self.macro_state = self.macro_analyzer.analyze(force=False)
         text = self._format_macro_message(self.macro_state)
         if SEND_MACRO_CARD_ON_COMMAND:
             img = render_macro_card_image(self.macro_state, self.get_now_eod().strftime("%Y-%m-%d %H:%M KSA"))
@@ -971,11 +1098,12 @@ class SPXSimulator:
         mkt = "مفتوح 🟢" if self.is_spx_market_open() else "مغلق ⚪"
         m, ind = self.macro_state or {}, self.last_indicators or {}
         pnl_usd, pnl_pct = self.get_unrealized_pnl()
+        open_qty = self.get_open_contracts_count()
         msg = (
             "📊 *حالة السوق والصفقات (SPX)*\n"
             f"وضع البيانات: *{DATA_SOURCE.upper()}* | البوت: *{state}*\n"
             f"جلسة SPX: *{mkt}* | الاتجاه: *{DIRECTION_MODE}*\n"
-            f"نطاق العقد: *${OPTION_CONTRACT_MIN:.2f}–${OPTION_CONTRACT_MAX:.2f} × {OPTION_CONTRACTS}*\n"
+            f"العقود المفتوحة: *{open_qty}* (السقف: *{MAX_TOTAL_CONTRACTS}*)\n"
             f"اتجاه الأخبار/الاقتصاد: *{m.get('regime', 'محايد')}* ({m.get('score', 0):+.2f})\n"
             f"السعر الحالي: *{self.current_price:.2f}* | RSI: *{ind.get('rsi', 0):.2f}*\n"
             f"الربح/الخسارة العائمة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*"
@@ -985,13 +1113,30 @@ class SPXSimulator:
 
     def cmd_balance(self):
         unrealized_usd, _ = self.get_unrealized_pnl()
-        msg = f"💰 *الرصيد الحالي*\nالنقد: *${self.cash:,.2f}* | القيمة: *${self.get_equity():,.2f}*\nمحقق: *${self.realized_pnl:+,.2f}* | عائم: *${unrealized_usd:+,.2f}*"
+        equity = self.get_equity()
+        msg = (
+            f"💰 *الرصيد الحالي*\n"
+            f"النقد: *${self.cash:,.2f}* ({to_sar(self.cash):,.2f} ر.س)\n"
+            f"القيمة: *${equity:,.2f}* ({to_sar(equity):,.2f} ر.س)\n"
+            f"محقق: *${self.realized_pnl:+,.2f}* | عائم: *${unrealized_usd:+,.2f}*"
+        )
         self.send_telegram_alert(msg)
         return msg
 
     def cmd_pnl(self):
-        unrealized_usd, unrealized_pct = self.get_unrealized_pnl()
-        msg = f"📊 *PnL الكلي:* *${self.realized_pnl + unrealized_usd:+,.2f}* (عائم: {unrealized_pct:+.2f}%)"
+        s = self.build_performance_summary()
+        msg = (
+            f"📊 *PnL الموحّد (USD / SAR @ {USD_TO_SAR:.2f})*\n"
+            f"• الصفقات: *{s['total_trades']}* (ربح: *{s['wins']}* | خسارة: *{s['losses']}*)\n"
+            f"• نسبة النجاح: *{s['win_rate_pct']:.2f}%*\n"
+            f"• التكلفة الموثقة: *${s['documented_cost_usd']:,.2f}* | *{s['documented_cost_sar']:,.2f} ر.س*\n"
+            f"• إجمالي الأرباح: *+${s['gross_profit_usd']:,.2f}* | *+{s['gross_profit_sar']:,.2f} ر.س*\n"
+            f"• إجمالي الخسائر: *-${abs(s['gross_loss_usd']):,.2f}* | *-{abs(s['gross_loss_sar']):,.2f} ر.س*\n"
+            f"• الصافي قبل العمولة: *${s['net_before_fee_usd']:+,.2f}* | *{s['net_before_fee_sar']:+,.2f} ر.س*\n"
+            f"• عمولة 5%: *-${abs(s['commission_5pct_usd']):,.2f}* | *-{abs(s['commission_5pct_sar']):,.2f} ر.س*\n"
+            f"• الصافي النهائي: *${s['net_after_fee_usd']:+,.2f}* | *{s['net_after_fee_sar']:+,.2f} ر.س*\n"
+            f"• العائم الحالي: *${s['unrealized_usd']:+,.2f}* | *{s['unrealized_sar']:+,.2f} ر.س*"
+        )
         self.send_telegram_alert(msg)
         return msg
 
@@ -1056,6 +1201,50 @@ class SPXSimulator:
         except Exception as e:
             logger.error("Telegram polling error: %s", e)
 
+    def _maybe_scale_in_position(self, spread_pct, macro, now_str, mode_label):
+        if not ENABLE_MULTI_CONTRACT_SCALING or self.positions == 0 or self.entry_price <= 0:
+            return
+        move_pct = (
+            ((self.current_price - self.entry_price) / self.entry_price) * 100.0
+            if self.positions > 0
+            else ((self.entry_price - self.current_price) / self.entry_price) * 100.0
+        )
+        trend_ok = (spread_pct >= MIN_EMA_SPREAD_PCT) if self.positions > 0 else (spread_pct <= -MIN_EMA_SPREAD_PCT)
+        if not trend_ok:
+            return
+
+        steps = [
+            ("step1", PYRAMID_STEP_1_PCT, PYRAMID_STEP_1_ADD),
+            ("step2", PYRAMID_STEP_2_PCT, PYRAMID_STEP_2_ADD),
+        ]
+        added_any = False
+        for step_key, threshold_pct, add_qty in steps:
+            if step_key in self.applied_pyramid_steps or move_pct < threshold_pct:
+                continue
+            current_qty = self.get_open_contracts_count()
+            remaining = MAX_TOTAL_CONTRACTS - current_qty
+            if remaining <= 0:
+                break
+            qty = min(max(1, add_qty), remaining)
+            px = sample_contract_price()
+            self.position_legs.append({
+                "entry_spot": self.current_price,
+                "contract_price": px,
+                "contracts": qty,
+                "step": step_key,
+            })
+            self.applied_pyramid_steps.append(step_key)
+            self.documented_cost_usd += px * qty * OPTION_MULTIPLIER
+            added_any = True
+            ctype = "CALL" if self.positions > 0 else "PUT"
+            self.send_telegram_alert(
+                f"➕ *تعزيز عقود {ctype} ({mode_label})*\n"
+                f"أضيف *{qty}* عقد بسعر *${px:.2f}* (الإجمالي المفتوح: *{self.get_open_contracts_count()}*)\n"
+                f"المؤشر: *{self.current_price:,.2f}* | {now_str}"
+            )
+        if added_any:
+            self.save_state()
+
     def run_strategy_cycle(self):
         today = self.get_today_str()
         if today != self.daily_date:
@@ -1090,6 +1279,7 @@ class SPXSimulator:
 
         now_str = self.get_now_eod().strftime("%Y-%m-%d %H:%M KSA")
         mode_label = DATA_SOURCE.upper()
+        spread_pct = ((ema9 - ema21) / max(ema21, 1e-6)) * 100.0
 
         if self.positions == 0:
             if not self.is_daily_risk_ok() or self.daily_trades_count >= self.effective_daily_cap:
@@ -1097,7 +1287,6 @@ class SPXSimulator:
             if (time.monotonic() - self.last_trade_ts) < TRADE_COOLDOWN_SECONDS:
                 return
 
-            spread_pct = ((ema9 - ema21) / max(ema21, 1e-6)) * 100.0
             bias = macro.get("bias", 0)
             long_bias_ok = (bias >= 1) if REQUIRE_TREND_BIAS else (bias >= 0)
             short_bias_ok = (bias <= -1) if REQUIRE_TREND_BIAS else (bias <= 0)
@@ -1109,6 +1298,14 @@ class SPXSimulator:
                 self.positions = 1
                 self.entry_price = self.current_price
                 self.entry_contract_price = sample_contract_price()
+                self.position_legs = [{
+                    "entry_spot": self.entry_price,
+                    "contract_price": self.entry_contract_price,
+                    "contracts": OPTION_CONTRACTS,
+                    "step": "base",
+                }]
+                self.applied_pyramid_steps = []
+                self.documented_cost_usd += self.entry_contract_price * OPTION_CONTRACTS * OPTION_MULTIPLIER
                 self.position_exposure_pct = BASE_POSITION_PCT
                 self.daily_trades_count += 1
                 self.last_trade_ts = time.monotonic()
@@ -1121,6 +1318,7 @@ class SPXSimulator:
                     img = render_trade_card_image(
                         "BUY", "CALL", self.entry_price, self.entry_contract_price,
                         regime=macro.get("regime", "محايد"), mode_label=mode_label, now_str=now_str,
+                        contracts_qty=OPTION_CONTRACTS,
                     )
                     self.send_telegram_photo(img, caption)
                 else:
@@ -1129,6 +1327,14 @@ class SPXSimulator:
                 self.positions = -1
                 self.entry_price = self.current_price
                 self.entry_contract_price = sample_contract_price()
+                self.position_legs = [{
+                    "entry_spot": self.entry_price,
+                    "contract_price": self.entry_contract_price,
+                    "contracts": OPTION_CONTRACTS,
+                    "step": "base",
+                }]
+                self.applied_pyramid_steps = []
+                self.documented_cost_usd += self.entry_contract_price * OPTION_CONTRACTS * OPTION_MULTIPLIER
                 self.position_exposure_pct = BASE_POSITION_PCT
                 self.daily_trades_count += 1
                 self.last_trade_ts = time.monotonic()
@@ -1141,42 +1347,55 @@ class SPXSimulator:
                     img = render_trade_card_image(
                         "SELL", "PUT", self.entry_price, self.entry_contract_price,
                         regime=macro.get("regime", "محايد"), mode_label=mode_label, now_str=now_str,
+                        contracts_qty=OPTION_CONTRACTS,
                     )
                     self.send_telegram_photo(img, caption)
                 else:
                     self.send_telegram_alert(caption)
         else:
+            self._maybe_scale_in_position(spread_pct, macro, now_str, mode_label)
             pnl_usd, pnl_pct, entry_c, exit_c = self.compute_contract_pnl()
             if pnl_pct >= EXIT_TARGET_CONTRACT_PCT or pnl_pct <= -EXIT_STOP_CONTRACT_PCT:
                 contract_type = "CALL" if self.positions > 0 else "PUT"
                 entry_px = self.entry_price
                 exit_px = self.current_price
+                total_qty = self.get_open_contracts_count()
                 self.cash += pnl_usd
                 self.realized_pnl += pnl_usd
+                if pnl_usd >= 0:
+                    self.gross_profit_usd += pnl_usd
+                    self.wins_count += 1
+                else:
+                    self.gross_loss_usd += abs(pnl_usd)
+                    self.losses_count += 1
+
                 self.trade_history.append({
                     "contract": contract_type, "entry": entry_px, "exit": exit_px,
                     "entry_contract_price": entry_c, "exit_contract_price": exit_c,
-                    "contracts": OPTION_CONTRACTS, "pnl_usd": pnl_usd, "pnl_pct": pnl_pct,
+                    "contracts": total_qty, "legs": list(self.position_legs),
+                    "pnl_usd": pnl_usd, "pnl_sar": to_sar(pnl_usd), "pnl_pct": pnl_pct,
                     "macro_regime": macro.get("regime"), "closed_at": self.get_now_eod().isoformat(),
                 })
                 self.positions = 0
                 self.entry_price = 0.0
                 self.entry_contract_price = 0.0
+                self.position_legs = []
+                self.applied_pyramid_steps = []
                 self.position_exposure_pct = 0.0
                 self.last_trade_ts = time.monotonic()
                 self.save_state()
                 icon = "🟢" if pnl_usd >= 0 else "🔴"
                 caption = (
                     f"{icon} *إغلاق عقد {contract_type} (محاكاة {mode_label})*\n"
-                    f"العقد: *${entry_c:.2f} → ${exit_c:.2f}* (×{OPTION_CONTRACTS})\n"
-                    f"النتيجة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*"
+                    f"العقد: *${entry_c:.2f} → ${exit_c:.2f}* (×{total_qty})\n"
+                    f"النتيجة: *${pnl_usd:+,.2f} ({to_sar(pnl_usd):+,.2f} ر.س | {pnl_pct:+.2f}%)*"
                 )
                 if SEND_TRADE_CARDS:
                     img = render_trade_card_image(
                         "CLOSE", contract_type, entry_px, entry_c,
                         exit_price=exit_px, exit_contract_px=exit_c,
                         pnl_usd=pnl_usd, pnl_pct=pnl_pct, regime=macro.get("regime", "محايد"),
-                        mode_label=mode_label, now_str=now_str,
+                        mode_label=mode_label, now_str=now_str, contracts_qty=total_qty,
                     )
                     self.send_telegram_photo(img, caption)
                 else:
@@ -1250,6 +1469,7 @@ def health():
         "market_hours_only": MARKET_HOURS_ONLY,
         "option_contract_range": [OPTION_CONTRACT_MIN, OPTION_CONTRACT_MAX],
         "option_contracts": OPTION_CONTRACTS,
+        "max_total_contracts": MAX_TOTAL_CONTRACTS,
         "macro_regime": regime,
         "strategy_alive": bool(strategy_thread and strategy_thread.is_alive()),
         "telegram_alive": bool(telegram_thread and telegram_thread.is_alive()),
@@ -1260,6 +1480,12 @@ def health():
 def macro_json():
     ensure_workers_started()
     return jsonify(bot_instance.macro_state if bot_instance else {}), 200
+
+
+@app.route("/pnl-json")
+def pnl_json():
+    ensure_workers_started()
+    return jsonify(bot_instance.build_performance_summary() if bot_instance else {}), 200
 
 
 if __name__ == "__main__":
