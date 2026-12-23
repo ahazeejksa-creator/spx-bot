@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 SPX Momentum & Liquidity Trading Bot (Simulation Mode)
-Standalone Render Web Service + Background Loop + Macro Scenarios & Card Generator
+Standalone Render Web Service + Background Loop + Macro Scenarios & High-Contrast Card Generator
 """
-import io
 import os
+import io
 import json
 import time
 import hashlib
@@ -33,6 +33,7 @@ logger = logging.getLogger("SPXMomentumBot")
 STATE_FILE = os.getenv("STATE_FILE", "/tmp/spx_bot_state.json")
 EOD_TIMEZONE = os.getenv("EOD_TIMEZONE", "Asia/Riyadh")
 BOT_BRAND_NAME = os.getenv("BOT_BRAND_NAME", "Iris Ultra bot")
+ARABIC_FONT_PATH = os.getenv("ARABIC_FONT_PATH", "")
 
 # --- Telegram ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
@@ -148,56 +149,163 @@ def build_event_scenario(title, time_label="16:30 KSA", impact_label="أولوي
     }
 
 
+def _load_card_font(size, bold=False):
+    candidates = [
+        ARABIC_FONT_PATH,
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _has_arabic_shaping():
+    try:
+        import arabic_reshaper  # noqa: F401
+        import bidi  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _format_ar_text(text):
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        return get_display(arabic_reshaper.reshape(text))
+    except Exception:
+        return text
+
+
+def _wrap_text(text, max_chars=58):
+    words = (text or "").split()
+    lines, cur = [], ""
+    for w in words:
+        if len(cur) + len(w) + 1 <= max_chars:
+            cur = f"{cur} {w}".strip()
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
 def render_macro_card_image(macro_state, now_str):
-    """Render a dark economic brief PNG card similar to the reference style with bot name at the bottom."""
+    """Clean, high-contrast economic brief card with highlighted title, impact, scenarios, and bot brand."""
     if not HAS_PIL:
         return None
     try:
-        width, height = 960, 560
-        img = Image.new("RGB", (width, height), (11, 20, 38))
+        width, height = 1080, 640
+        img = Image.new("RGB", (width, height), (10, 18, 34))
         draw = ImageDraw.Draw(img)
 
-        # Header & footer bars
-        draw.rectangle([0, 0, width, 86], fill=(17, 31, 58))
-        draw.rectangle([0, height - 62, width, height], fill=(15, 25, 46))
-        draw.rounded_rectangle([28, 108, width - 28, height - 84], radius=16, fill=(20, 35, 62), outline=(45, 76, 122), width=2)
+        f_brand = _load_card_font(22, bold=True)
+        f_title = _load_card_font(34, bold=True)
+        f_sub = _load_card_font(20, bold=False)
+        f_badge = _load_card_font(18, bold=True)
+        f_body = _load_card_font(20, bold=False)
 
-        font_title = ImageFont.load_default()
         regime = macro_state.get("regime", "محايد")
         score = macro_state.get("score", 0.0)
         events = macro_state.get("events") or []
         primary = events[0] if events else build_event_scenario(
-            "إنفاق وتضخم PCE / GDP",
+            "GDP / PCE",
             time_label=macro_state.get("active_window") or "16:30 KSA",
-            impact_label="أولوية مرتفعة" if macro_state.get("near_high_impact_event") else "متابعة",
+            impact_label="HIGH IMPACT" if macro_state.get("near_high_impact_event") else "MEDIUM",
         )
 
-        regime_color = (34, 197, 94) if regime == "إيجابي" else ((239, 68, 68) if regime == "سلبي" else (245, 158, 11))
+        has_ar_shaping = _has_arabic_shaping()
 
-        draw.text((48, 22), "ECONOMIC BRIEF  |  SPX MACRO RADAR", fill=(226, 232, 240), font=font_title)
-        draw.text((48, 48), f"{now_str}  •  Regime: {regime} ({score:+.2f})", fill=regime_color, font=font_title)
+        if regime == "إيجابي":
+            regime_label, regime_color = ("إيجابي" if has_ar_shaping else "BULLISH"), (34, 197, 94)
+        elif regime == "سلبي":
+            regime_label, regime_color = ("سلبي" if has_ar_shaping else "BEARISH"), (239, 68, 68)
+        else:
+            regime_label, regime_color = ("محايد" if has_ar_shaping else "NEUTRAL"), (245, 158, 11)
 
-        draw.text((54, 134), f"Event: {primary['title']}", fill=(248, 250, 252), font=font_title)
-        draw.text((54, 164), f"Time: {primary['time']}   |   Priority: {primary['impact']}", fill=(148, 163, 184), font=font_title)
+        raw_title = str(primary.get("title", "Economic Release"))
+        if not has_ar_shaping:
+            title_map = {
+                "إنفاق وتضخم PCE": "PCE Inflation & Spending",
+                "الناتج المحلي GDP": "US GDP Growth Rate",
+                "مؤشر أسعار المستهلك CPI": "CPI Inflation Report",
+                "قرار الفائدة / الفيدرالي FOMC": "FOMC Rate Decision",
+                "الوظائف غير الزراعية NFP": "US Non-Farm Payrolls (NFP)",
+            }
+            card_title = title_map.get(raw_title, raw_title)
+            card_impact = "HIGH PRIORITY" if macro_state.get("near_high_impact_event") else "ECONOMIC WATCH"
+            bull_head = "BULLISH / POSITIVE IMPACT"
+            bear_head = "BEARISH / NEGATIVE IMPACT"
+            bull_txt = "Lower inflation / balanced growth eases yields and supports SPX upside."
+            bear_txt = "Hotter inflation / sharp surprise lifts yields and pressures SPX."
+            note_txt = "Avoid impulsive entries inside the high-impact news window; wait for confirmation."
+        else:
+            card_title = _format_ar_text(raw_title)
+            card_impact = _format_ar_text(str(primary.get("impact", "أولوية مرتفعة")))
+            bull_head = _format_ar_text("السيناريو الإيجابي (داعم للصعود)")
+            bear_head = _format_ar_text("السيناريو السلبي (ضاغط على السوق)")
+            bull_txt = _format_ar_text(str(primary.get("bull_case", "")))
+            bear_txt = _format_ar_text(str(primary.get("bear_case", "")))
+            note_txt = _format_ar_text(str(macro_state.get("reason", "")))
 
-        draw.line([(54, 196), (width - 54, 196)], fill=(51, 65, 85), width=2)
+        # --- Header ---
+        draw.rectangle([0, 0, width, 96], fill=(16, 29, 54))
+        draw.rectangle([0, 92, width, 96], fill=regime_color)
+        draw.text((42, 22), "ECONOMIC BRIEF  |  SPX MACRO RADAR", fill=(241, 245, 249), font=f_brand)
+        draw.text((42, 54), f"{now_str}   |   Score: {score:+.2f}", fill=(148, 163, 184), font=f_sub)
 
-        draw.text((54, 218), "Bullish Scenario (Positive):", fill=(74, 222, 128), font=font_title)
-        draw.text((54, 244), primary["bull_case"][:96], fill=(226, 232, 240), font=font_title)
+        # Regime pill on header right
+        draw.rounded_rectangle([width - 220, 26, width - 42, 70], radius=22, fill=regime_color)
+        draw.text((width - 190, 36), regime_label, fill=(10, 18, 34), font=f_badge)
 
-        draw.text((54, 286), "Bearish Scenario (Negative):", fill=(248, 113, 113), font=font_title)
-        draw.text((54, 312), primary["bear_case"][:96], fill=(226, 232, 240), font=font_title)
+        # --- Highlight Event Card ---
+        draw.rounded_rectangle([40, 122, width - 40, 260], radius=16, fill=(20, 36, 66), outline=(56, 189, 248), width=2)
+        time_label = str(primary.get("time", "16:30 KSA"))
+        draw.rounded_rectangle([64, 142, 232, 178], radius=10, fill=(14, 116, 144))
+        draw.text((80, 149), time_label, fill=(248, 250, 252), font=f_badge)
 
-        reason = macro_state.get("reason", "")
-        draw.text((54, 368), f"Guard / Note: {reason[:92]}", fill=(250, 204, 21), font=font_title)
+        draw.rounded_rectangle([248, 142, 490, 178], radius=10, fill=(180, 83, 9))
+        draw.text((266, 149), card_impact, fill=(255, 251, 235), font=f_badge)
 
-        if len(events) > 1:
-            others = ", ".join(ev["title"] for ev in events[1:4])
-            draw.text((54, 408), f"Other Events: {others[:92]}", fill=(148, 163, 184), font=font_title)
+        draw.text((64, 194), card_title, fill=(255, 255, 255), font=f_title)
 
-        # Bot brand name at the bottom
-        draw.text((48, height - 40), f"Bot: {BOT_BRAND_NAME}", fill=(56, 189, 248), font=font_title)
-        draw.text((width - 250, height - 40), "Simulation / Guard Active", fill=(148, 163, 184), font=font_title)
+        # --- Bullish & Bearish Scenario Boxes ---
+        box_top, box_bot = 284, 474
+        mid_x = width // 2
+
+        draw.rounded_rectangle([40, box_top, mid_x - 14, box_bot], radius=14, fill=(16, 42, 34), outline=(34, 197, 94), width=2)
+        draw.rectangle([40, box_top, mid_x - 14, box_top + 46], fill=(20, 83, 45))
+        draw.text((62, box_top + 12), bull_head, fill=(187, 247, 208), font=f_badge)
+        y = box_top + 68
+        for line in _wrap_text(bull_txt, max_chars=42)[:4]:
+            draw.text((62, y), line, fill=(226, 232, 240), font=f_body)
+            y += 28
+
+        draw.rounded_rectangle([mid_x + 14, box_top, width - 40, box_bot], radius=14, fill=(46, 20, 26), outline=(239, 68, 68), width=2)
+        draw.rectangle([mid_x + 14, box_top, width - 40, box_top + 46], fill=(127, 29, 29))
+        draw.text((mid_x + 36, box_top + 12), bear_head, fill=(254, 202, 202), font=f_badge)
+        y = box_top + 68
+        for line in _wrap_text(bear_txt, max_chars=42)[:4]:
+            draw.text((mid_x + 36, y), line, fill=(226, 232, 240), font=f_body)
+            y += 28
+
+        # --- Guard Note Bar ---
+        draw.rounded_rectangle([40, 496, width - 40, 554], radius=12, fill=(30, 41, 59), outline=(245, 158, 11), width=1)
+        draw.text((62, 514), note_txt[:96], fill=(253, 224, 71), font=f_sub)
+
+        # --- Footer with Bot Brand ---
+        draw.rectangle([0, height - 66, width, height], fill=(15, 23, 42))
+        draw.line([(0, height - 66), (width, height - 66)], fill=(56, 189, 248), width=2)
+        draw.rounded_rectangle([40, height - 52, 320, height - 14], radius=19, fill=(14, 165, 233))
+        draw.text((62, height - 45), BOT_BRAND_NAME, fill=(10, 18, 34), font=f_badge)
+        draw.text((width - 330, height - 42), "SPX Automated News Guard", fill=(148, 163, 184), font=f_sub)
 
         buf = io.BytesIO()
         img.save(buf, format="PNG")
