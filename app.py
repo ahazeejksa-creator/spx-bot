@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 SPX Momentum & Liquidity Trading Bot (Simulation Mode)
-Standalone Render Web Service + Always-Alive Loop + Live Macro/Actuals Auto-Alert
+Standalone Render Web Service + Always-Alive Loop + Market Hours Guard + Live Macro/Actuals Auto-Alert
 """
 import os
 import io
@@ -48,6 +48,11 @@ INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "100000.0"))
 TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0.75"))
 STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.75"))
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "15"))
+
+# --- Market Hours & Direction Guards ---
+MARKET_HOURS_ONLY = os.getenv("MARKET_HOURS_ONLY", "true").lower() == "true"
+DIRECTION_MODE = os.getenv("DIRECTION_MODE", "long_only").lower()  # "long_only" | "both" | "short_only"
+REQUIRE_TREND_BIAS = os.getenv("REQUIRE_TREND_BIAS", "true").lower() == "true"
 
 RSI_LONG_MIN = float(os.getenv("RSI_LONG_MIN", "40.0"))
 RSI_LONG_MAX = float(os.getenv("RSI_LONG_MAX", "75.0"))
@@ -664,8 +669,9 @@ class SPXSimulator:
 
         self.register_telegram_commands()
         self.send_telegram_alert(
-            f"🚀 *{BOT_BRAND_NAME} Started (Live Polling + Simulation)*\n"
-            f"وضع البيانات: *{DATA_SOURCE}* | تحديث الأخبار كل *{NEWS_CACHE_TTL_SECONDS}s*\n"
+            f"🚀 *{BOT_BRAND_NAME} Started (Live Polling + Guards)*\n"
+            f"وضع البيانات: *{DATA_SOURCE}* | الاتجاه: *{DIRECTION_MODE}*\n"
+            f"حارس أوقات السوق: *{'مفعل' if MARKET_HOURS_ONLY else 'معطل'}*\n"
             f"حالة السوق الاقتصادية: *{self.macro_state['regime']}*\n"
             f"الرصيد النقدي: *${self.cash:,.2f}*"
         )
@@ -675,6 +681,17 @@ class SPXSimulator:
 
     def get_today_str(self):
         return self.get_now_eod().strftime("%Y-%m-%d")
+
+    def is_spx_market_open(self):
+        if not MARKET_HOURS_ONLY:
+            return True
+        now_ny = datetime.now(ZoneInfo("America/New_York"))
+        if now_ny.weekday() >= 5:
+            return False
+        minutes_now = now_ny.hour * 60 + now_ny.minute
+        market_open = 9 * 60 + 30   # 09:30 NY
+        market_close = 16 * 60 + 0  # 16:00 NY
+        return market_open <= minutes_now <= market_close
 
     def load_state(self):
         if not os.path.exists(STATE_FILE):
@@ -925,12 +942,14 @@ class SPXSimulator:
 
     def cmd_status(self):
         state = "نشط 🟢" if self.is_trading_active else "متوقف 🔴"
+        mkt = "مفتوح 🟢" if self.is_spx_market_open() else "مغلق ⚪"
         m = self.macro_state or {}
         ind = self.last_indicators or {}
         pnl_usd, pnl_pct = self.get_unrealized_pnl()
         msg = (
             "📊 *حالة السوق والصفقات (SPX)*\n"
             f"وضع البيانات: *{DATA_SOURCE}* | البوت: *{state}*\n"
+            f"جلسة SPX: *{mkt}* | الاتجاه: *{DIRECTION_MODE}*\n"
             f"اتجاه الأخبار/الاقتصاد: *{m.get('regime', 'محايد')}* ({m.get('score', 0):+.2f})\n"
             f"السعر الحالي: *{self.current_price:.2f}* | RSI: *{ind.get('rsi', 0):.2f}*\n"
             f"الربح/الخسارة العائمة: *${pnl_usd:+,.2f} ({pnl_pct:+.2f}%)*"
@@ -1045,6 +1064,9 @@ class SPXSimulator:
         if not self.is_trading_active:
             return
 
+        if not self.is_spx_market_open():
+            return
+
         macro = self.macro_state or {"bias": 0, "regime": "محايد", "near_high_impact_event": False}
         if BLOCK_ENTRIES_ON_HIGH_IMPACT_NEWS and macro.get("near_high_impact_event"):
             return
@@ -1054,20 +1076,28 @@ class SPXSimulator:
                 return
             bull_cross = ema9 > ema21 and prev["ema_9"] <= prev["ema_21"]
             bear_cross = ema9 < ema21 and prev["ema_9"] >= prev["ema_21"]
-            if bull_cross and macro.get("bias", 0) >= 0 and RSI_LONG_MIN < rsi < RSI_LONG_MAX:
+
+            bias = macro.get("bias", 0)
+            long_bias_ok = (bias >= 1) if REQUIRE_TREND_BIAS else (bias >= 0)
+            short_bias_ok = (bias <= -1) if REQUIRE_TREND_BIAS else (bias <= 0)
+
+            allow_long = DIRECTION_MODE in ("long_only", "both")
+            allow_short = DIRECTION_MODE in ("both", "short_only")
+
+            if allow_long and bull_cross and long_bias_ok and RSI_LONG_MIN < rsi < RSI_LONG_MAX:
                 self.positions = 1
                 self.entry_price = self.current_price
                 self.position_exposure_pct = BASE_POSITION_PCT
                 self.daily_trades_count += 1
                 self.save_state()
-                self.send_telegram_alert(f"🚀 *SPX BUY* عند *{self.entry_price:.2f}* | *{macro.get('regime')}*")
-            elif bear_cross and macro.get("bias", 0) <= 0 and RSI_SHORT_MIN < rsi < RSI_SHORT_MAX:
+                self.send_telegram_alert(f"🚀 *SPX BUY (CALL)* عند *{self.entry_price:.2f}* | *{macro.get('regime')}*")
+            elif allow_short and bear_cross and short_bias_ok and RSI_SHORT_MIN < rsi < RSI_SHORT_MAX:
                 self.positions = -1
                 self.entry_price = self.current_price
                 self.position_exposure_pct = BASE_POSITION_PCT
                 self.daily_trades_count += 1
                 self.save_state()
-                self.send_telegram_alert(f"📉 *SPX SHORT* عند *{self.entry_price:.2f}* | *{macro.get('regime')}*")
+                self.send_telegram_alert(f"📉 *SPX SHORT (PUT)* عند *{self.entry_price:.2f}* | *{macro.get('regime')}*")
         else:
             pnl_usd, pnl_pct = self.get_unrealized_pnl()
             if pnl_pct >= TAKE_PROFIT_PCT or pnl_pct <= -STOP_LOSS_PCT:
