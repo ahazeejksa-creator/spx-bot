@@ -7,6 +7,9 @@ Supported Telegram Commands:
 - /status   : Show current market status (price, RSI, EMAs, S/R) & open trades
 - /balance  : Show current balance, cash, realized/unrealized PnL & equity
 - /pnl      : Calculate total current profits & losses (realized + unrealized)
+- /eod      : Daily report (today)
+- /weekly   : Weekly report (last 7 days)
+- /monthly  : Monthly report (current month)
 - /forecast : Show expected profit forecast based on open position & history
 - /stop     : Close all open trades immediately & stop automated trading
 """
@@ -19,7 +22,7 @@ import tempfile
 import requests
 import numpy as np
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 try:
@@ -37,12 +40,12 @@ logger = logging.getLogger("SPXMomentumBot")
 # Configuration (Simulation / Paper Trading)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID_HERE")
-INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "100000.0"))  # USD
+INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "10000.0"))  # USD (Default: $10,000)
 USD_TO_SAR = 3.75  # Fixed USD to SAR exchange rate
-COMMISSION_PER_CONTRACT_USD = float(os.getenv("COMMISSION_PER_CONTRACT_USD", "1.99"))  # Derayah Global Pro options commission per contract per side
+COMMISSION_PER_CONTRACT_USD = float(os.getenv("COMMISSION_PER_CONTRACT_USD", "1.99"))  # Derayah Global Pro options commission per contract per side ($3.98 round-trip)
 SIMULATION_MODE = True
 
-# Persistence & EOD Report Configuration
+# Persistence & Report Configuration
 STATE_FILE = os.getenv("STATE_FILE", "data/spx_bot_state.json")
 EOD_TIMEZONE = os.getenv("EOD_TIMEZONE", "America/New_York")
 EOD_REPORT_TIME = os.getenv("EOD_REPORT_TIME", "16:05")
@@ -96,13 +99,16 @@ BOT_COMMANDS = [
     {"command": "status", "description": "عرض حالة السوق والصفقات المفتوحة"},
     {"command": "balance", "description": "عرض الرصيد الحالي للحساب"},
     {"command": "pnl", "description": "حساب مجموع الأرباح والخسائر الحالية"},
+    {"command": "eod", "description": "التقرير اليومي للأرباح والخسائر"},
+    {"command": "weekly", "description": "التقرير الأسبوعي (آخر 7 أيام)"},
+    {"command": "monthly", "description": "التقرير الشهري (الشهر الحالي)"},
     {"command": "forecast", "description": "عرض توقع الربح للصفقة والحساب"},
     {"command": "stop", "description": "إيقاف جميع الصفقات فوراً وإيقاف التداول"},
 ]
 
 
 class SPXSimulator:
-    def __init__(self, initial_capital=100000.0):
+    def __init__(self, initial_capital=10000.0):
         self.capital = initial_capital
         self.cash = initial_capital
         self.positions = 0  # 1 = LONG, -1 = SHORT, 0 = FLAT
@@ -143,8 +149,9 @@ class SPXSimulator:
         self.send_telegram_alert(
             "🚀 *SPX Bot Started Successfully!*\n"
             f"{status_note}\n"
-            f"الرصيد النقدي: *${self.cash:,.2f}* | الصفقات المسجلة: *{len(self.trade_history)}*\n"
-            "استخدم /status لحالة السوق أو /balance للرصيد أو /eod للتقرير اليومي."
+            f"الرصيد النقدي: *${self.cash:,.2f}* (*{self.to_sar(self.cash):,.2f} ر.س*)\n"
+            f"العمولة المعتمدة: *${COMMISSION_PER_CONTRACT_USD:.2f} لكل عقد/جهة* (Derayah Pro)\n"
+            "استخدم /eod لليومي، /weekly للأسبوعي، /monthly للشهري."
         )
 
     def get_now_eod(self):
@@ -160,16 +167,13 @@ class SPXSimulator:
         """Check if US stock market (S&P 500 / CBOE / NYSE) is currently open on regular hours and not on a holiday."""
         try:
             now_ny = self.get_now_eod()
-            # 1. Check weekend (Saturday = 5, Sunday = 6)
             if now_ny.weekday() >= 5:
                 return False
-            # 2. Check trading hours (Regular Session: 09:30 AM to 04:00 PM Eastern Time)
             current_time = now_ny.time()
             market_open_time = datetime.strptime("09:30", "%H:%M").time()
             market_close_time = datetime.strptime("16:00", "%H:%M").time()
             if not (market_open_time <= current_time <= market_close_time):
                 return False
-            # 3. Check US Market Holidays
             year = now_ny.year
 
             def nth_weekday(yr, m, wd, n):
@@ -274,7 +278,6 @@ class SPXSimulator:
         }
 
     def load_state(self):
-        """Load balance, open position, trade history, and EOD tracking from external JSON file."""
         if not os.path.exists(STATE_FILE):
             return False
         try:
@@ -309,7 +312,6 @@ class SPXSimulator:
             return False
 
     def save_state(self):
-        """Atomically persist bot state to external JSON file so it survives Render updates."""
         state_dir = os.path.dirname(os.path.abspath(STATE_FILE))
         os.makedirs(state_dir, exist_ok=True)
         payload = {
@@ -357,7 +359,6 @@ class SPXSimulator:
             logger.error("Failed to register Telegram commands: %s", e)
 
     def fetch_derayah_spx_data(self):
-        """Fetch live SPX intraday OHLCV data from Derayah Global via IBKR Client Portal Gateway."""
         if not DERAYAH_VERIFY_SSL:
             import urllib3
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -374,7 +375,7 @@ class SPXSimulator:
         bars = payload.get("data", [])
         if not bars or len(bars) < 22:
             raise ValueError(f"Insufficient bars returned from Derayah Global gateway: {len(bars)}")
-        df = pd.DataFrame({
+        return pd.DataFrame({
             "timestamp": pd.to_datetime([b["t"] for b in bars], unit="ms"),
             "open": [float(b["o"]) for b in bars],
             "high": [float(b["h"]) for b in bars],
@@ -382,10 +383,8 @@ class SPXSimulator:
             "close": [float(b["c"]) for b in bars],
             "volume": [float(b.get("v", 0)) for b in bars],
         })
-        return df
 
     def _resolve_derayah_spx_conid(self):
-        """Return configured SPX conid or search IBKR gateway for SPX index."""
         if SPX_CONID:
             return SPX_CONID
         search_url = f"{DERAYAH_GATEWAY_URL}/iserver/secdef/search"
@@ -398,7 +397,6 @@ class SPXSimulator:
         raise ValueError("Could not resolve SPX conid from Derayah Global gateway.")
 
     def fetch_spx_data(self):
-        """Fetch SPX data from Derayah Global with safe fallback to mock data."""
         if DATA_SOURCE == "derayah":
             try:
                 return self.fetch_derayah_spx_data()
@@ -521,19 +519,23 @@ class SPXSimulator:
         return {
             "inline_keyboard": [
                 [
-                    {"text": "💰 الرصيد الحالي", "callback_data": "/balance"},
-                    {"text": "📊 الأرباح والخسائر", "callback_data": "/pnl"},
+                    {"text": "💰 الرصيد", "callback_data": "/balance"},
+                    {"text": "📊 PnL", "callback_data": "/pnl"},
                 ],
                 [
-                    {"text": "📈 حالة السوق", "callback_data": "/status"},
-                    {"text": "🧾 التقرير اليومي EOD", "callback_data": "/eod"},
+                    {"text": "📈 الحالة", "callback_data": "/status"},
+                    {"text": "🧾 يومي", "callback_data": "/eod"},
+                ],
+                [
+                    {"text": "📅 أسبوعي", "callback_data": "/weekly"},
+                    {"text": "🗓️ شهري", "callback_data": "/monthly"},
                 ],
                 [
                     {"text": "🎯 توقع الربح", "callback_data": "/forecast"},
-                    {"text": "🛑 إيقاف الصفقات فوراً", "callback_data": "/stop"},
+                    {"text": "🛑 إيقاف فوري", "callback_data": "/stop"},
                 ],
                 [
-                    {"text": "▶️ بدء / استئناف التداول", "callback_data": "/start"},
+                    {"text": "▶️ تشغيل", "callback_data": "/start"},
                 ],
             ]
         }
@@ -606,9 +608,7 @@ class SPXSimulator:
         df=None,
         contract_symbol="SPX",
     ):
-        """Render a dark-themed PNG summary card for a contract execution."""
         if not HAS_MATPLOTLIB:
-            logger.warning("matplotlib is not installed; skipping contract image generation.")
             return None
         try:
             is_bull = "BUY" in signal_type or (pnl_usd is not None and pnl_usd >= 0)
@@ -671,7 +671,6 @@ class SPXSimulator:
             return None
 
     def send_telegram_photo(self, image_bytes, caption, reply_markup=None):
-        """Send a contract execution image to Telegram, falling back to text alert."""
         if not image_bytes or TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
             self.send_telegram_alert(caption, reply_markup=reply_markup)
             return
@@ -725,11 +724,13 @@ class SPXSimulator:
             "🚀 *تم بدء/استئناف عمل البوت (SPX Bot)*\n"
             f"الوضع: {mode}\nالحالة: *نشط*\n\n"
             "الأوامر المتاحة:\n"
-            "• /start - بدء أو استئناف التداول\n"
-            "• /status - حالة السوق والصفقات المفتوحة\n"
-            "• /balance - الرصيد الحالي والأرباح/الخسائر\n"
-            "• /forecast - توقع الربح\n"
-            "• /stop - إيقاف التداول مؤقتاً"
+            "• /status - حالة السوق والصفقات\n"
+            "• /balance - الرصيد الحالي\n"
+            "• /pnl - الأرباح والخسائر الموحدة\n"
+            "• /eod - التقرير اليومي\n"
+            "• /weekly - التقرير الأسبوعي\n"
+            "• /monthly - التقرير الشهري\n"
+            "• /stop - إيقاف الصفقات فوراً"
         )
 
     def cmd_status(self):
@@ -756,11 +757,10 @@ class SPXSimulator:
         equity = self.get_equity()
         return (
             "💰 *الرصيد الحالي للحساب*\n"
-            f"رأس المال المبدئي: *${self.capital:,.2f}*\n"
-            f"الرصيد النقدي (Cash): *${self.cash:,.2f}*\n"
-            f"الربح/الخسارة المحققة: *${self.realized_pnl:+,.2f}*\n"
-            f"الربح/الخسارة غير المحققة: *${unrealized_usd:+,.2f}*\n"
-            f"إجمالي القيمة (Equity): *${equity:,.2f}*\n"
+            f"رأس المال المبدئي: *${self.capital:,.2f}* (*{self.to_sar(self.capital):,.2f} ر.س*)\n"
+            f"النقد: *${self.cash:,.2f}* (*{self.to_sar(self.cash):,.2f} ر.س*)\n"
+            f"القيمة: *${equity:,.2f}* (*{self.to_sar(equity):,.2f} ر.س*)\n"
+            f"محقق: *${self.realized_pnl:+,.2f}* | عائم: *${unrealized_usd:+,.2f}*\n"
             f"عدد الصفقات المغلقة: *{len(self.trade_history)}*"
         )
 
@@ -789,19 +789,19 @@ class SPXSimulator:
         pnl = self.get_total_pnl()
         stats = self.get_performance_stats()
         open_label = "توجد صفقة مفتوحة" if self.positions != 0 else "لا توجد صفقات مفتوحة"
+        gross_before_comm = stats['net_profit_usd'] + stats['total_commission_usd']
         return (
-            "📊 *مجموع الأرباح والخسائر الحالية (PnL)*\n"
-            f"سعر الصرف الثابت: *1 USD = {USD_TO_SAR:.2f} SAR*\n"
-            f"الأرباح المحققة: *${stats['gross_profit_usd']:+,.2f}* (*{stats['gross_profit_sar']:+,.2f} ر.س*)\n"
-            f"الخسائر المحققة: *${stats['gross_loss_usd']:+,.2f}* (*{stats['gross_loss_sar']:+,.2f} ر.س*)\n"
-            f"التكلفة الإجمالية: *${stats['total_cost_usd']:,.2f}* (*{stats['total_cost_sar']:,.2f} ر.س*)\n"
-            f"إجمالي العمولات المخصومة: *${stats['total_commission_usd']:,.2f}* (*{stats['total_commission_sar']:,.2f} ر.س*)\n"
-            f"صافي الربح المحقق: *${stats['net_profit_usd']:+,.2f}* (*{stats['net_profit_sar']:+,.2f} ر.س*)\n"
-            f"الأرباح/الخسائر غير المحققة: *${pnl['unrealized_usd']:+,.2f}* (*{self.to_sar(pnl['unrealized_usd']):+,.2f} ر.س*) ({pnl['unrealized_pct']:+.2f}%)\n"
-            f"الإجمالي الكلي: *${pnl['total_usd']:+,.2f}* (*{self.to_sar(pnl['total_usd']):+,.2f} ر.س*) ({pnl['total_pct']:+.2f}%)\n"
-            f"نسبة النجاح: *{stats['win_rate']:.1f}%* (رابحة: *{stats['wins']}* | خاسرة: *{stats['losses']}*)\n"
-            f"عدد الصفقات المغلقة: *{stats['total_trades']}*\n"
-            f"الصفقات المفتوحة: *{open_label}*"
+            f"📊 *PnL الموحّد (USD / SAR @ {USD_TO_SAR:.2f})*\n"
+            f"• الصفقات: *{stats['total_trades']}* (ربح: *{stats['wins']}* | خسارة: *{stats['losses']}*)\n"
+            f"• نسبة النجاح: *{stats['win_rate']:.2f}%*\n"
+            f"• التكلفة الموثقة: *${stats['total_cost_usd']:,.2f}* | *{stats['total_cost_sar']:,.2f} ر.س*\n"
+            f"• إجمالي الأرباح: *${stats['gross_profit_usd']:+,.2f}* | *{stats['gross_profit_sar']:+,.2f} ر.س*\n"
+            f"• إجمالي الخسائر: *${stats['gross_loss_usd']:+,.2f}* | *{stats['gross_loss_sar']:+,.2f} ر.س*\n"
+            f"• الصافي قبل العمولة: *${gross_before_comm:+,.2f}* | *{self.to_sar(gross_before_comm):+,.2f} ر.س*\n"
+            f"• عمولة دراية برو (${COMMISSION_PER_CONTRACT_USD:.2f}/عقد/جهة): *-${stats['total_commission_usd']:,.2f}* | *-{stats['total_commission_sar']:,.2f} ر.س*\n"
+            f"• الصافي النهائي: *${stats['net_profit_usd']:+,.2f}* | *{stats['net_profit_sar']:+,.2f} ر.س*\n"
+            f"• العائم الحالي: *${pnl['unrealized_usd']:+,.2f}* | *{self.to_sar(pnl['unrealized_usd']):+,.2f} ر.س*\n"
+            f"• الصفقات المفتوحة: *{open_label}*"
         )
 
     def cmd_stop(self):
@@ -813,54 +813,58 @@ class SPXSimulator:
                 f"تم إغلاق الصفقة: *{closed_info['action']}*\n"
                 f"نتيجة الصفقة: *${closed_info['pnl_usd']:+,.2f} ({closed_info['pnl_pct']:+.2f}%)*\n"
                 f"الرصيد النقدي بعد الإغلاق: *${self.cash:,.2f}*\n"
-                "لن يفتح البوت صفقات جديدة حتى تضغط على زر بدء/استئناف التداول أو ترسل /start."
+                "لن يفتح البوت صفقات جديدة حتى تضغط على زر تشغيل أو ترسل /start."
             )
         return (
             "🛑 *تم إيقاف التداول التلقائي فوراً*\n"
             "لا توجد صفقات مفتوحة لإغلاقها حالياً.\n"
-            "لن يفتح البوت صفقات جديدة حتى تضغط على زر بدء/استئناف التداول أو ترسل /start."
+            "لن يفتح البوت صفقات جديدة حتى تضغط على زر تشغيل أو ترسل /start."
+        )
+
+    def _build_period_report(self, title, trades):
+        stats = self.get_performance_stats(trades)
+        gross_before_comm = stats["net_profit_usd"] + stats["total_commission_usd"]
+        best_trade = max((float(t.get("pnl_usd", 0.0)) for t in trades), default=0.0)
+        worst_trade = min((float(t.get("pnl_usd", 0.0)) for t in trades), default=0.0)
+        equity = self.get_equity()
+        return (
+            f"{title}\n"
+            f"• الصفقات المغلقة: *{stats['total_trades']}* (ربح: *{stats['wins']}* ✅ | خسارة: *{stats['losses']}* ❌)\n"
+            f"• نسبة النجاح: *{stats['win_rate']:.1f}%*\n"
+            f"• الصافي قبل العمولة: *${gross_before_comm:+,.2f}* | *{self.to_sar(gross_before_comm):+,.2f} ر.س*\n"
+            f"• العمولات (Derayah Pro): *-${stats['total_commission_usd']:,.2f}* | *-{stats['total_commission_sar']:,.2f} ر.س*\n"
+            f"• صافي الربح/الخسارة: *${stats['net_profit_usd']:+,.2f}* | *{stats['net_profit_sar']:+,.2f} ر.س*\n"
+            f"• أكبر ربح: *${best_trade:+,.2f}* | أكبر خسارة: *${worst_trade:+,.2f}*\n"
+            f"• إجمالي القيمة الحالي: *${equity:,.2f}* (*{self.to_sar(equity):,.2f} ر.س*)"
         )
 
     def build_eod_report(self, report_date=None):
-        """Build an accurate End-of-Day (EOD) profit & loss summary for the given date."""
         target_date = report_date or self.get_today_str()
-        today_trades = [
-            t for t in self.trade_history
-            if str(t.get("closed_at", "")).startswith(target_date)
-        ]
-        wins = [t for t in today_trades if t.get("pnl_usd", 0.0) > 0]
-        losses = [t for t in today_trades if t.get("pnl_usd", 0.0) < 0]
-        total_trades = len(today_trades)
-        win_rate = (len(wins) / total_trades * 100.0) if total_trades > 0 else 0.0
-        day_realized_usd = sum(float(t.get("pnl_usd", 0.0)) for t in today_trades)
-        base_equity = self.daily_start_equity if self.daily_start_equity > 0 else self.capital
-        day_realized_pct = (day_realized_usd / base_equity * 100.0) if base_equity > 0 else 0.0
-        best_trade = max((float(t.get("pnl_usd", 0.0)) for t in today_trades), default=0.0)
-        worst_trade = min((float(t.get("pnl_usd", 0.0)) for t in today_trades), default=0.0)
-        unrealized_usd, unrealized_pct = self.get_unrealized_pnl()
-        equity = self.get_equity()
-        return (
-            f"🧾 *التقرير اليومي للأرباح والخسائر (EOD - {target_date})*\n"
-            f"رأس مال بداية اليوم: *${base_equity:,.2f}*\n"
-            f"إجمالي القيمة الحالي (Equity): *${equity:,.2f}*\n\n"
-            f"عدد الصفقات المغلقة اليوم: *{total_trades}*\n"
-            f"رابحة: *{len(wins)}* ✅ | خاسرة: *{len(losses)}* ❌\n"
-            f"نسبة النجاح: *{win_rate:.1f}%*\n\n"
-            f"صافي ربح/خسارة اليوم (المحققة): *${day_realized_usd:+,.2f} ({day_realized_pct:+.2f}%)*\n"
-            f"أكبر ربح: *${best_trade:+,.2f}* | أكبر خسارة: *${worst_trade:+,.2f}*\n"
-            f"الربح/الخسارة العائمة (المفتوحة): *${unrealized_usd:+,.2f} ({unrealized_pct:+.2f}%)*\n\n"
-            f"إجمالي الربح/الخسارة التراكمية: *${self.realized_pnl:+,.2f}*\n"
-            f"الرصيد النقدي المتاح: *${self.cash:,.2f}*"
-        )
+        today_trades = [t for t in self.trade_history if str(t.get("closed_at", "")).startswith(target_date)]
+        return self._build_period_report(f"🧾 *التقرير اليومي (EOD - {target_date})*", today_trades)
+
+    def build_weekly_report(self):
+        cutoff = (self.get_now_eod() - timedelta(days=7)).strftime("%Y-%m-%d")
+        weekly_trades = [t for t in self.trade_history if str(t.get("closed_at", ""))[:10] >= cutoff]
+        return self._build_period_report(f"📅 *التقرير الأسبوعي (من {cutoff} حتى اليوم)*", weekly_trades)
+
+    def build_monthly_report(self):
+        month_prefix = self.get_now_eod().strftime("%Y-%m")
+        monthly_trades = [t for t in self.trade_history if str(t.get("closed_at", "")).startswith(month_prefix)]
+        return self._build_period_report(f"🗓️ *التقرير الشهري ({month_prefix})*", monthly_trades)
 
     def cmd_eod(self):
         return self.build_eod_report()
 
+    def cmd_weekly(self):
+        return self.build_weekly_report()
+
+    def cmd_monthly(self):
+        return self.build_monthly_report()
+
     def maybe_send_eod_report(self):
-        """Send the EOD report once per day after EOD_REPORT_TIME and roll daily equity."""
         now_eod = self.get_now_eod()
         today_str = now_eod.strftime("%Y-%m-%d")
-        # Handle new trading day rollover
         if self.daily_date != today_str:
             self.daily_date = today_str
             self.daily_start_equity = self.get_equity()
@@ -889,6 +893,8 @@ class SPXSimulator:
             "/pnl": self.cmd_pnl,
             "/eod": self.cmd_eod,
             "/report": self.cmd_eod,
+            "/weekly": self.cmd_weekly,
+            "/monthly": self.cmd_monthly,
             "/forecast": self.cmd_forecast,
             "/profit": self.cmd_forecast,
             "/stop": self.cmd_stop,
@@ -946,14 +952,12 @@ class SPXSimulator:
             "support": float(latest["support"]), "resistance": float(latest["resistance"]),
         }
 
-        # Check and send automated daily End-of-Day (EOD) report after market close
         self.maybe_send_eod_report()
 
         if not self.is_trading_active:
             logger.info("Trading is paused (/stop). Skipping strategy execution.")
             return
 
-        # Check market open status (regular trading hours & holidays check) before opening any new position
         if self.positions == 0 and not self.is_market_open():
             logger.info("Market is currently closed or today is a holiday. Skipping new entries.")
             return
@@ -963,13 +967,9 @@ class SPXSimulator:
                 logger.warning("Daily loss limit (-%.2f%%) reached. Skipping new entries.", MAX_DAILY_LOSS_PCT)
                 return
             if self.daily_trades_count >= self.effective_daily_cap:
-                logger.info(
-                    "Daily trade cap reached (%d/%d | VolRatio: %.2fx).",
-                    self.daily_trades_count, self.effective_daily_cap, volume_ratio,
-                )
+                logger.info("Daily trade cap reached (%d/%d | VolRatio: %.2fx).", self.daily_trades_count, self.effective_daily_cap, volume_ratio)
                 return
 
-            # Flexible Entry: EMA Crossover OR Trend-Continuation Pullback + MACD confirmation
             bull_cross = ema9 > ema21 and prev["ema_9"] <= prev["ema_21"]
             bear_cross = ema9 < ema21 and prev["ema_9"] >= prev["ema_21"]
             bull_pullback = (
@@ -1050,7 +1050,6 @@ class SPXSimulator:
             pnl_usd, pnl_pct = self.get_unrealized_pnl()
             self.update_trailing_stop(atr)
 
-            # Smart Scaling with the Trend (Pyramiding)
             if (
                 ENABLE_SMART_SCALING
                 and self.scale_level < MAX_SCALE_LEVELS
@@ -1070,7 +1069,6 @@ class SPXSimulator:
                         self.entry_price = ((self.entry_price * old_exp) + (self.current_price * added_exp)) / new_exp
                         self.position_exposure_pct = new_exp
                         self.scale_level += 1
-                        # Protect combined profit at breakeven after scaling in
                         if self.positions > 0:
                             self.trailing_stop_price = max(self.trailing_stop_price, self.entry_price * 1.0005)
                         else:
@@ -1086,7 +1084,6 @@ class SPXSimulator:
                             f"إجمالي التعرض: *{self.position_exposure_pct * 100:.0f}%* | الوقف المتحرك: *{self.trailing_stop_price:.2f}*"
                         )
 
-            # Exit conditions: Trailing Stop OR Take Profit OR Hard Stop Loss
             trailing_hit = False
             if self.trailing_active and self.trailing_stop_price > 0:
                 if self.positions > 0 and self.current_price <= self.trailing_stop_price:
