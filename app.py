@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 Iris Ultra - app.py
-- Render Web Service health endpoint (/) so deployment stays alive
-- Immediate crash & traceback logging (faulthandler + sys/threading excepthook)
-- Connects to IB Gateway via ib_insync (local or VPS host/port)
-- Telegram notifications + /status, /eod, /weekly, /monthly commands
+- Render Web Service health endpoint (/) & (/health)
+- Optional Telegram Webhook endpoint (/webhook) + Polling fallback
+- Connects to IB Gateway via ib_insync (local 127.0.0.1:7496 or VPS host/port)
+- Safe default: LIVE_TRADING_ENABLED=false
 """
 
 import asyncio
@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-# Immediate unbuffered logs so Render never hides early exits
+# Immediate unbuffered logs
 try:
     sys.stdout.reconfigure(line_buffering=True)
     sys.stderr.reconfigure(line_buffering=True)
@@ -48,23 +48,23 @@ sys.excepthook = _log_excepthook
 threading.excepthook = _thread_excepthook
 atexit.register(_on_exit)
 
-# Ensure MainThread has an event loop before importing ib_insync/eventkit
+# Python 3.14 compatibility before importing ib_insync/eventkit
 try:
     asyncio.get_event_loop()
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
 import aiohttp
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from ib_insync import IB, Index, LimitOrder, MarketOrder, Option, util
 
 # =========================
-# Configuration
+# Port & Gateway Configuration
 # =========================
 PORT = int(os.getenv("PORT", "10000"))
 
 ENABLE_IB_CONNECT = os.getenv("ENABLE_IB_CONNECT", "true").lower() == "true"
-IB_HOST = os.getenv("IB_HOST", "127.0.0.1")
+IB_HOST = os.getenv("IB_HOST", "127.0.0.1").strip()
 IB_PORT = int(os.getenv("IB_PORT", "7496"))
 IB_CLIENT_ID = int(os.getenv("IB_CLIENT_ID", "11"))
 
@@ -75,8 +75,13 @@ COMMISSION_PER_SIDE = float(os.getenv("COMMISSION_PER_SIDE", "1.99"))
 DAILY_LOSS_LIMIT_PCT = float(os.getenv("DAILY_LOSS_LIMIT_PCT", "2.5"))
 MIN_BALANCE_FOR_TRADES = float(os.getenv("MIN_BALANCE_FOR_TRADES", "300.0"))
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# =========================
+# Telegram Configuration
+# =========================
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_MODE = os.getenv("TELEGRAM_MODE", "polling").strip().lower()  # "polling" | "webhook"
+TELEGRAM_WEBHOOK_URL = os.getenv("TELEGRAM_WEBHOOK_URL", "").strip()
 
 STATE_FILE = os.getenv("IRIS_STATE_FILE", "iris_ultra_state.json")
 NY_TZ = ZoneInfo("America/New_York")
@@ -117,15 +122,25 @@ class BotState:
     last_monthly_sent: str = ""
 
 
-class TelegramNotifier:
+class TelegramBridge:
     def __init__(self, token: str, chat_id: str):
-        self.token = token.strip()
-        self.chat_id = chat_id.strip()
+        self.token = token
+        self.chat_id = chat_id
         self._offset: Optional[int] = None
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
 
     @property
     def enabled(self) -> bool:
         return bool(self.token and self.chat_id)
+
+    def send_sync(self, text: str) -> None:
+        if not self.enabled:
+            print(f"[TG-SKIPPED] {text}", flush=True)
+            return
+        if self.loop and self.loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.send(text), self.loop)
+        else:
+            asyncio.run(self.send(text))
 
     async def send(self, text: str) -> None:
         if not self.enabled:
@@ -142,11 +157,30 @@ class TelegramNotifier:
         except Exception as exc:
             print(f"[TG-EXCEPTION] {exc}", flush=True)
 
+    async def setup_webhook_if_needed(self) -> None:
+        if not self.enabled:
+            return
+        async with aiohttp.ClientSession() as session:
+            if TELEGRAM_MODE == "webhook" and TELEGRAM_WEBHOOK_URL:
+                url = f"https://api.telegram.org/bot{self.token}/setWebhook"
+                async with session.post(url, json={"url": TELEGRAM_WEBHOOK_URL}, timeout=15) as resp:
+                    print(f"[TG-WEBHOOK-SET] status={resp.status} url={TELEGRAM_WEBHOOK_URL}", flush=True)
+            else:
+                url = f"https://api.telegram.org/bot{self.token}/deleteWebhook"
+                async with session.post(url, json={"drop_pending_updates": False}, timeout=15) as resp:
+                    print(f"[TG-WEBHOOK-CLEAR] status={resp.status}", flush=True)
+
     async def poll_commands(self, bot: "IrisUltraBot") -> None:
         if not self.enabled:
-            print("[TG-POLL] Disabled (missing token or chat_id).", flush=True)
+            print("[TG-POLL] Disabled (missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID).", flush=True)
             return
+        await self.setup_webhook_if_needed()
+        if TELEGRAM_MODE == "webhook" and TELEGRAM_WEBHOOK_URL:
+            print("[TG-POLL] Webhook mode active; skipping getUpdates loop.", flush=True)
+            return
+
         url = f"https://api.telegram.org/bot{self.token}/getUpdates"
+        print("[TG-POLL] Polling started.", flush=True)
         while True:
             try:
                 params = {"timeout": 20}
@@ -158,12 +192,16 @@ class TelegramNotifier:
                             data = await resp.json()
                             for upd in data.get("result", []):
                                 self._offset = upd["update_id"] + 1
-                                msg = upd.get("message", {})
+                                msg = upd.get("message") or upd.get("edited_message") or {}
                                 chat_id = str(msg.get("chat", {}).get("id", ""))
                                 text = (msg.get("text") or "").strip().lower()
                                 if chat_id != self.chat_id:
                                     continue
-                                await bot.handle_command(text)
+                                if text:
+                                    await bot.handle_command(text)
+                        elif resp.status == 409:
+                            print("[TG-CONFLICT] Another instance is polling this bot token.", flush=True)
+                            await asyncio.sleep(10)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -174,7 +212,7 @@ class TelegramNotifier:
 class IrisUltraBot:
     def __init__(self):
         self.ib = IB()
-        self.tg = TelegramNotifier(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
+        self.tg = TelegramBridge(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
         self.state = self._load_state()
         self.account_id: str = ""
         self.net_liq: float = 0.0
@@ -239,7 +277,7 @@ class IrisUltraBot:
                 await self.tg.send(
                     f"✅ <b>Iris Ultra متصل بـ IB Gateway</b>\n"
                     f"الحساب: <code>{self.account_id}</code>\n"
-                    f"العنوان: <code>{IB_HOST}:{IB_PORT}</code>\n"
+                    f"المنفذ: <code>{IB_HOST}:{IB_PORT}</code> (clientId={IB_CLIENT_ID})\n"
                     f"الوضع: <b>{mode_label}</b>\n"
                     f"الرصيد (NetLiq): <b>${self.net_liq:,.2f}</b>"
                 )
@@ -252,16 +290,14 @@ class IrisUltraBot:
                 self._last_connect_err_tg = now_ts
                 await self.tg.send(
                     f"⚠️ <b>تعذر الاتصال بـ IB Gateway</b> (<code>{IB_HOST}:{IB_PORT}</code>)\n"
-                    f"إذا كنتِ على Render، تأكدي أن IB_HOST يشير إلى VPS شغال."
+                    f"تأكدي من تشغيل Gateway وتفعيل API Socket Clients على المنفذ {IB_PORT}."
                 )
             return False
 
     def _on_ib_disconnected(self) -> None:
         self._last_connected_state = False
         print("[IB] Disconnected from Gateway.", flush=True)
-        asyncio.create_task(
-            self.tg.send("⚠️ <b>انقطع الاتصال مع IB Gateway</b> — جاري إعادة المحاولة...")
-        )
+        asyncio.create_task(self.tg.send("⚠️ <b>انقطع الاتصال مع IB Gateway</b> — جاري إعادة المحاولة..."))
 
     def _on_ib_error(self, reqId, errorCode, errorString, contract) -> None:
         if errorCode in (2104, 2106, 2158):
@@ -396,13 +432,17 @@ class IrisUltraBot:
         )
 
     async def handle_command(self, cmd: str) -> None:
-        if cmd == "/status":
+        cmd = cmd.split("@")[0].strip().lower()
+        if cmd in ("/status", "/ping"):
             connected = self.ib.isConnected()
-            await self.refresh_account_metrics()
+            if connected:
+                await self.refresh_account_metrics()
             spot = await self.get_spx_spot() if connected else None
             await self.tg.send(
                 f"📡 <b>حالة البوت</b>\n"
-                f"الاتصال بـ Gateway: <b>{'متصل ✅' if connected else 'غير متصل ❌'}</b>\n"
+                f"منفذ Gateway: <code>{IB_HOST}:{IB_PORT}</code>\n"
+                f"الاتصال: <b>{'متصل ✅' if connected else 'غير متصل ❌'}</b>\n"
+                f"وضع تليجرام: <code>{TELEGRAM_MODE}</code>\n"
                 f"التداول الحي: <b>{'مفعّل' if LIVE_TRADING_ENABLED else 'معطّل (أمان)'}</b>\n"
                 f"الرصيد: <b>${self.net_liq:,.2f}</b>\n"
                 f"SPX Spot: <b>{spot if spot else 'غير متاح'}</b>"
@@ -413,6 +453,14 @@ class IrisUltraBot:
             await self.tg.send(self._build_report("weekly"))
         elif cmd == "/monthly":
             await self.tg.send(self._build_report("monthly"))
+        elif cmd == "/help":
+            await self.tg.send(
+                "الأوامر المتاحة:\n"
+                "/status — حالة الربط والرصيد\n"
+                "/eod — تقرير نهاية اليوم\n"
+                "/weekly — التقرير الأسبوعي\n"
+                "/monthly — التقرير الشهري"
+            )
 
     async def _scheduled_reports_loop(self) -> None:
         while True:
@@ -439,7 +487,9 @@ class IrisUltraBot:
             await asyncio.sleep(30)
 
     async def run(self) -> None:
-        print("[BOT-LOOP] Starting Telegram poller and scheduled reports...", flush=True)
+        self.tg.loop = asyncio.get_running_loop()
+        print("[BOT-LOOP] Starting Telegram bridge and scheduled reports...", flush=True)
+        await self.tg.send("🟢 <b>Iris Ultra بدأ التشغيل</b> وجاهز لاستقبال الأوامر.")
         poll_task = asyncio.create_task(self.tg.poll_commands(self))
         report_task = asyncio.create_task(self._scheduled_reports_loop())
         try:
@@ -448,8 +498,6 @@ class IrisUltraBot:
                     ok = await self.connect_ib()
                     if ok:
                         await self.refresh_account_metrics()
-                        if self.is_market_open() and not self.halted_today:
-                            pass
                 await asyncio.sleep(30)
         except Exception as exc:
             print(f"[BOT-LOOP-ERROR] {exc}", flush=True)
@@ -471,12 +519,25 @@ def health():
     return jsonify(
         {
             "status": "ok",
+            "gateway": f"{IB_HOST}:{IB_PORT}",
             "ib_enabled": ENABLE_IB_CONNECT,
             "ib_connected": bot.ib.isConnected(),
+            "telegram_mode": TELEGRAM_MODE,
             "live_trading_enabled": LIVE_TRADING_ENABLED,
             "net_liq": bot.net_liq,
         }
     )
+
+
+@web_app.route("/webhook", methods=["POST"])
+def telegram_webhook():
+    update = request.get_json(silent=True) or {}
+    msg = update.get("message") or update.get("edited_message") or {}
+    chat_id = str(msg.get("chat", {}).get("id", ""))
+    text = (msg.get("text") or "").strip().lower()
+    if TELEGRAM_CHAT_ID and chat_id == TELEGRAM_CHAT_ID and text and bot.tg.loop:
+        asyncio.run_coroutine_threadsafe(bot.handle_command(text), bot.tg.loop)
+    return jsonify({"ok": True})
 
 
 def _start_bot_thread() -> None:
@@ -491,7 +552,7 @@ def _start_bot_thread() -> None:
 
 
 if __name__ == "__main__":
-    print(f"[BOOT] Starting Flask on 0.0.0.0:{PORT} | IB_HOST={IB_HOST}:{IB_PORT}", flush=True)
+    print(f"[BOOT] Flask 0.0.0.0:{PORT} | Gateway={IB_HOST}:{IB_PORT} | TG_MODE={TELEGRAM_MODE}", flush=True)
     threading.Thread(target=_start_bot_thread, name="IrisBotThread", daemon=True).start()
     try:
         web_app.run(host="0.0.0.0", port=PORT, use_reloader=False)
