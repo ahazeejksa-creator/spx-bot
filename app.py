@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Iris Ultra - app.py
+Iris Ultra - Complete app.py with Asyncio Loop Fix
 - Render Web Service health endpoint (/) & (/health)
 - Optional Telegram Webhook endpoint (/webhook) + Polling fallback
-- Connects to IB Gateway via ib_insync (local 127.0.0.1:7496 or VPS host/port)
+- Connects to IB Gateway via ib_insync
 - Safe default: LIVE_TRADING_ENABLED=false
 """
 
@@ -47,12 +47,6 @@ def _on_exit():
 sys.excepthook = _log_excepthook
 threading.excepthook = _thread_excepthook
 atexit.register(_on_exit)
-
-# Python 3.14 compatibility before importing ib_insync/eventkit
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
 
 import aiohttp
 from flask import Flask, jsonify, request
@@ -132,15 +126,6 @@ class TelegramBridge:
     @property
     def enabled(self) -> bool:
         return bool(self.token and self.chat_id)
-
-    def send_sync(self, text: str) -> None:
-        if not self.enabled:
-            print(f"[TG-SKIPPED] {text}", flush=True)
-            return
-        if self.loop and self.loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.send(text), self.loop)
-        else:
-            asyncio.run(self.send(text))
 
     async def send(self, text: str) -> None:
         if not self.enabled:
@@ -542,9 +527,10 @@ def telegram_webhook():
 
 def _start_bot_thread() -> None:
     try:
+        # تهيئة بيئة المزامنة بشكل صارم قبل أي عملية
+        util.patchAsyncio()
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        util.patchAsyncio()
         loop.run_until_complete(bot.run())
     except Exception as exc:
         print(f"[BOT-THREAD-FATAL] {exc}", flush=True)
