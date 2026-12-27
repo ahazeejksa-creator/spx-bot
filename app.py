@@ -1,30 +1,34 @@
 # -*- coding: utf-8 -*-
 """
-Iris Ultra - SPX Live Connector (IB Gateway via ib_insync)
-- Connects to local IB Gateway on 127.0.0.1:7496
-- Sends Telegram connection status & /eod, /weekly, /monthly reports
-- Keeps LIVE_TRADING_ENABLED=False by default for safe verification
+Iris Ultra - app.py
+- Render Web Service health endpoint (/) so deployment stays alive
+- Connects to IB Gateway via ib_insync (local or VPS host/port)
+- Telegram notifications + /status, /eod, /weekly, /monthly commands
+- Safe default: LIVE_TRADING_ENABLED=false until ready for live orders
 """
 
 import asyncio
 import datetime
 import json
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import aiohttp
+from flask import Flask, jsonify
 from ib_insync import IB, Index, LimitOrder, MarketOrder, Option, util
 
 # =========================
 # Configuration
 # =========================
+PORT = int(os.getenv("PORT", "10000"))
+
 IB_HOST = os.getenv("IB_HOST", "127.0.0.1")
 IB_PORT = int(os.getenv("IB_PORT", "7496"))
 IB_CLIENT_ID = int(os.getenv("IB_CLIENT_ID", "11"))
 
-# Safety switch: keep False until funds are deposited and you want live orders
 LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true"
 
 INITIAL_CAPITAL = float(os.getenv("INITIAL_CAPITAL", "10000.0"))
@@ -39,7 +43,6 @@ STATE_FILE = os.getenv("IRIS_STATE_FILE", "iris_ultra_state.json")
 NY_TZ = ZoneInfo("America/New_York")
 RIYADH_TZ = ZoneInfo("Asia/Riyadh")
 
-# US Market Holidays (extend annually as needed)
 US_HOLIDAYS = {
     datetime.date(2026, 1, 1),
     datetime.date(2026, 1, 19),
@@ -138,6 +141,7 @@ class IrisUltraBot:
         self.buying_power: float = 0.0
         self.halted_today: bool = False
         self._last_connected_state: Optional[bool] = None
+        self._last_connect_err_tg: float = 0.0
 
     def _load_state(self) -> BotState:
         if not os.path.exists(STATE_FILE):
@@ -181,7 +185,7 @@ class IrisUltraBot:
         if self.ib.isConnected():
             return True
         try:
-            await self.ib.connectAsync(IB_HOST, IB_PORT, clientId=IB_CLIENT_ID, timeout=15)
+            await self.ib.connectAsync(IB_HOST, IB_PORT, clientId=IB_CLIENT_ID, timeout=12)
             accounts = self.ib.managedAccounts()
             self.account_id = accounts[0] if accounts else "UNKNOWN"
             await self.refresh_account_metrics()
@@ -193,7 +197,7 @@ class IrisUltraBot:
                 await self.tg.send(
                     f"✅ <b>Iris Ultra متصل بـ IB Gateway</b>\n"
                     f"الحساب: <code>{self.account_id}</code>\n"
-                    f"المنفذ: <code>{IB_HOST}:{IB_PORT}</code>\n"
+                    f"العنوان: <code>{IB_HOST}:{IB_PORT}</code>\n"
                     f"الوضع: <b>{mode_label}</b>\n"
                     f"الرصيد (NetLiq): <b>${self.net_liq:,.2f}</b>"
                 )
@@ -201,6 +205,13 @@ class IrisUltraBot:
         except Exception as exc:
             self._last_connected_state = False
             print(f"[IB-CONNECT-ERR] {exc}")
+            now_ts = datetime.datetime.now().timestamp()
+            if now_ts - self._last_connect_err_tg > 900:
+                self._last_connect_err_tg = now_ts
+                await self.tg.send(
+                    f"⚠️ <b>تعذر الاتصال بـ IB Gateway</b> (<code>{IB_HOST}:{IB_PORT}</code>)\n"
+                    f"إذا كنتِ على Render، تأكدي أن IB_HOST يشير إلى VPS شغال."
+                )
             return False
 
     def _on_ib_disconnected(self) -> None:
@@ -253,8 +264,8 @@ class IrisUltraBot:
         self,
         expiry_yyyymmdd: str,
         strike: float,
-        right: str,  # "C" or "P"
-        action: str,  # "BUY" or "SELL"
+        right: str,
+        action: str,
         qty: int,
         limit_price: Optional[float] = None,
     ) -> None:
@@ -394,7 +405,6 @@ class IrisUltraBot:
                 if ok:
                     await self.refresh_account_metrics()
                     if self.is_market_open() and not self.halted_today:
-                        # Hook your existing SPX signal check here before calling execute_option_order(...)
                         pass
                 await asyncio.sleep(30)
         finally:
@@ -404,7 +414,30 @@ class IrisUltraBot:
                 self.ib.disconnect()
 
 
+bot = IrisUltraBot()
+web_app = Flask(__name__)
+
+
+@web_app.route("/")
+@web_app.route("/health")
+def health():
+    return jsonify(
+        {
+            "status": "ok",
+            "ib_connected": bot.ib.isConnected(),
+            "live_trading_enabled": LIVE_TRADING_ENABLED,
+            "net_liq": bot.net_liq,
+        }
+    )
+
+
+def _start_bot_thread() -> None:
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    util.patchAsyncio()
+    loop.run_until_complete(bot.run())
+
+
 if __name__ == "__main__":
-    util.startLoop()
-    bot = IrisUltraBot()
-    asyncio.run(bot.run())
+    threading.Thread(target=_start_bot_thread, daemon=True).start()
+    web_app.run(host="0.0.0.0", port=PORT, use_reloader=False)
