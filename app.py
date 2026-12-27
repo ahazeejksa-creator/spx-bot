@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Iris Ultra - Complete app.py
+Iris Ultra - Complete app.py with Asyncio Task Wrap
 - Python 3.14 + eventkit/ib_insync import guard
 - Render Web Service health endpoint (/) & (/health)
 - Optional Telegram Webhook endpoint (/webhook) + Polling fallback
@@ -490,7 +490,9 @@ class IrisUltraBot:
         try:
             while True:
                 if ENABLE_IB_CONNECT:
-                    ok = await self.connect_ib()
+                    # Wraps connection in an asyncio Task to ensure asyncio.current_task() is active
+                    conn_task = asyncio.create_task(self.connect_ib())
+                    ok = await conn_task
                     if ok:
                         await self.refresh_account_metrics()
                 await asyncio.sleep(30)
