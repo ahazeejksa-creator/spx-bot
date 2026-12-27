@@ -4,7 +4,7 @@ Iris Ultra - Complete app.py
 - Python 3.14 + eventkit/ib_insync import guard
 - Render Web Service health endpoint (/) & (/health)
 - Optional Telegram Webhook endpoint (/webhook) + Polling fallback
-- Connects to IB Gateway via ib_insync
+- Connects to IB Gateway via ib_insync (local 127.0.0.1:7496 or VPS host/port)
 - Safe default: LIVE_TRADING_ENABLED=false
 """
 
