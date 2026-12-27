@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Iris Ultra - Complete app.py
-- Python 3.14 + eventkit/ib_insync import guard
-- Safe aiohttp requests (avoids ClientTimeout outside task errors)
+Iris Ultra - Complete app.py (Python 3.14 safe)
+- Uses requests/urllib in threads for Telegram (no aiohttp Timeout issues)
 - Render Web Service health endpoint (/) & (/health)
 - Optional Telegram Webhook endpoint (/webhook) + Polling fallback
 - Connects to IB Gateway via ib_insync
@@ -18,6 +17,9 @@ import os
 import sys
 import threading
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -56,9 +58,8 @@ try:
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
-import aiohttp
 from flask import Flask, jsonify, request
-from ib_insync import IB, Index, LimitOrder, MarketOrder, Option, util
+from ib_insync import IB, Index, LimitOrder, MarketOrder, Option
 
 # =========================
 # Port & Gateway Configuration
@@ -135,36 +136,52 @@ class TelegramBridge:
     def enabled(self) -> bool:
         return bool(self.token and self.chat_id)
 
-    async def _post_json(self, url: str, payload: dict, total_sec: float = 15.0) -> Optional[dict]:
-        async def _req():
-            timeout = aiohttp.ClientTimeout(total=total_sec)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, json=payload) as resp:
-                    text = await resp.text()
-                    if resp.status != 200:
-                        print(f"[TG-ERROR] {resp.status}: {text}", flush=True)
-                        return None
-                    try:
-                        return json.loads(text)
-                    except Exception:
-                        return {"ok": True}
+    def _http_post_json_sync(self, url: str, payload: dict, timeout_sec: float = 15.0) -> Optional[dict]:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                if resp.status != 200:
+                    print(f"[TG-ERROR] {resp.status}: {body}", flush=True)
+                    return None
+                return json.loads(body) if body else {"ok": True}
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            print(f"[TG-ERROR] {exc.code}: {body}", flush=True)
+            return None
+        except Exception as exc:
+            print(f"[TG-EXCEPTION] {exc}", flush=True)
+            return None
 
-        return await asyncio.create_task(_req())
-
-    async def _get_json(self, url: str, params: dict, total_sec: float = 35.0) -> Optional[dict]:
-        async def _req():
-            timeout = aiohttp.ClientTimeout(total=total_sec)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, params=params) as resp:
-                    if resp.status == 409:
-                        return {"_conflict": True}
-                    if resp.status != 200:
-                        body = await resp.text()
-                        print(f"[TG-POLL-HTTP] {resp.status}: {body}", flush=True)
-                        return None
-                    return await resp.json()
-
-        return await asyncio.create_task(_req())
+    def _http_get_updates_sync(self, timeout_sec: float = 32.0) -> Optional[dict]:
+        params = {"timeout": "20"}
+        if self._offset is not None:
+            params["offset"] = str(self._offset)
+        qs = urllib.parse.urlencode(params)
+        url = f"https://api.telegram.org/bot{self.token}/getUpdates?{qs}"
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                if resp.status != 200:
+                    print(f"[TG-POLL-HTTP] {resp.status}: {body}", flush=True)
+                    return None
+                return json.loads(body)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409:
+                return {"_conflict": True}
+            body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            print(f"[TG-POLL-HTTP] {exc.code}: {body}", flush=True)
+            return None
+        except Exception as exc:
+            print(f"[TG-POLL-ERR] {exc}", flush=True)
+            return None
 
     async def send(self, text: str) -> None:
         if not self.enabled:
@@ -172,25 +189,19 @@ class TelegramBridge:
             return
         url = f"https://api.telegram.org/bot{self.token}/sendMessage"
         payload = {"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"}
-        try:
-            await self._post_json(url, payload, total_sec=15.0)
-        except Exception as exc:
-            print(f"[TG-EXCEPTION] {exc}", flush=True)
+        await asyncio.to_thread(self._http_post_json_sync, url, payload, 15.0)
 
     async def setup_webhook_if_needed(self) -> None:
         if not self.enabled:
             return
-        try:
-            if TELEGRAM_MODE == "webhook" and TELEGRAM_WEBHOOK_URL:
-                url = f"https://api.telegram.org/bot{self.token}/setWebhook"
-                res = await self._post_json(url, {"url": TELEGRAM_WEBHOOK_URL}, total_sec=15.0)
-                print(f"[TG-WEBHOOK-SET] url={TELEGRAM_WEBHOOK_URL} res={res}", flush=True)
-            else:
-                url = f"https://api.telegram.org/bot{self.token}/deleteWebhook"
-                res = await self._post_json(url, {"drop_pending_updates": False}, total_sec=15.0)
-                print(f"[TG-WEBHOOK-CLEAR] res={res}", flush=True)
-        except Exception as exc:
-            print(f"[TG-WEBHOOK-ERR] {exc}", flush=True)
+        if TELEGRAM_MODE == "webhook" and TELEGRAM_WEBHOOK_URL:
+            url = f"https://api.telegram.org/bot{self.token}/setWebhook"
+            res = await asyncio.to_thread(self._http_post_json_sync, url, {"url": TELEGRAM_WEBHOOK_URL}, 15.0)
+            print(f"[TG-WEBHOOK-SET] url={TELEGRAM_WEBHOOK_URL} res={res}", flush=True)
+        else:
+            url = f"https://api.telegram.org/bot{self.token}/deleteWebhook"
+            res = await asyncio.to_thread(self._http_post_json_sync, url, {"drop_pending_updates": False}, 15.0)
+            print(f"[TG-WEBHOOK-CLEAR] res={res}", flush=True)
 
     async def poll_commands(self, bot: "IrisUltraBot") -> None:
         if not self.enabled:
@@ -201,14 +212,10 @@ class TelegramBridge:
             print("[TG-POLL] Webhook mode active; skipping getUpdates loop.", flush=True)
             return
 
-        url = f"https://api.telegram.org/bot{self.token}/getUpdates"
         print("[TG-POLL] Polling started.", flush=True)
         while True:
             try:
-                params = {"timeout": 20}
-                if self._offset is not None:
-                    params["offset"] = self._offset
-                data = await self._get_json(url, params=params, total_sec=35.0)
+                data = await asyncio.to_thread(self._http_get_updates_sync, 32.0)
                 if not data:
                     await asyncio.sleep(3)
                     continue
@@ -282,24 +289,39 @@ class IrisUltraBot:
         market_close = now_ny.replace(hour=16, minute=0, second=0, microsecond=0)
         return market_open <= now_ny <= market_close
 
+    def _connect_ib_sync(self) -> bool:
+        ib_tmp = IB()
+        try:
+            ib_tmp.connect(IB_HOST, IB_PORT, clientId=IB_CLIENT_ID, timeout=6)
+            accounts = ib_tmp.managedAccounts()
+            self.account_id = accounts[0] if accounts else "UNKNOWN"
+            try:
+                summary = ib_tmp.accountSummary()
+                for item in summary:
+                    if item.currency == "USD":
+                        if item.tag == "NetLiquidation":
+                            self.net_liq = float(item.value)
+                        elif item.tag == "BuyingPower":
+                            self.buying_power = float(item.value)
+            except Exception:
+                pass
+            self.ib = ib_tmp
+            return True
+        except Exception as exc:
+            print(f"[IB-CONNECT-ERR] {exc}", flush=True)
+            try:
+                ib_tmp.disconnect()
+            except Exception:
+                pass
+            return False
+
     async def connect_ib(self) -> bool:
         if not ENABLE_IB_CONNECT:
             return False
         if self.ib.isConnected():
             return True
-        try:
-            await asyncio.to_thread(
-                self.ib.connect,
-                IB_HOST,
-                IB_PORT,
-                clientId=IB_CLIENT_ID,
-                timeout=8,
-            )
-            accounts = await asyncio.to_thread(self.ib.managedAccounts)
-            self.account_id = accounts[0] if accounts else "UNKNOWN"
-            await self.refresh_account_metrics()
-            self.ib.disconnectedEvent += self._on_ib_disconnected
-            self.ib.errorEvent += self._on_ib_error
+        ok = await asyncio.to_thread(self._connect_ib_sync)
+        if ok:
             if self._last_connected_state is not True:
                 self._last_connected_state = True
                 mode_label = "LIVE ORDERS ON" if LIVE_TRADING_ENABLED else "SAFE / READ-ONLY (ORDERS OFF)"
@@ -311,38 +333,16 @@ class IrisUltraBot:
                     f"الرصيد (NetLiq): <b>${self.net_liq:,.2f}</b>"
                 )
             return True
-        except Exception as exc:
-            self._last_connected_state = False
-            print(f"[IB-CONNECT-ERR] {exc}", flush=True)
-            now_ts = datetime.datetime.now().timestamp()
-            if now_ts - self._last_connect_err_tg > 900:
-                self._last_connect_err_tg = now_ts
-                await self.tg.send(
-                    f"⚠️ <b>تعذر الاتصال بـ IB Gateway</b> (<code>{IB_HOST}:{IB_PORT}</code>)\n"
-                    f"تأكدي من تشغيل Gateway وتفعيل API Socket Clients على المنفذ {IB_PORT}."
-                )
-            return False
 
-    def _on_ib_disconnected(self) -> None:
         self._last_connected_state = False
-        print("[IB] Disconnected from Gateway.", flush=True)
-        if self.tg.loop and self.tg.loop.is_running():
-            asyncio.run_coroutine_threadsafe(
-                self.tg.send("⚠️ <b>انقطع الاتصال مع IB Gateway</b> — جاري إعادة المحاولة..."),
-                self.tg.loop,
+        now_ts = datetime.datetime.now().timestamp()
+        if now_ts - self._last_connect_err_tg > 900:
+            self._last_connect_err_tg = now_ts
+            await self.tg.send(
+                f"⚠️ <b>تعذر الاتصال بـ IB Gateway</b> (<code>{IB_HOST}:{IB_PORT}</code>)\n"
+                f"تأكدي من تشغيل Gateway وتفعيل API Socket Clients على المنفذ {IB_PORT}."
             )
-
-    def _on_ib_error(self, reqId, errorCode, errorString, contract) -> None:
-        if errorCode in (2104, 2106, 2158):
-            return
-        msg = f"[IB-ERR {errorCode}] reqId={reqId}: {errorString}"
-        print(msg, flush=True)
-        if errorCode in (201, 202, 110, 135, 321, 502, 504):
-            if self.tg.loop and self.tg.loop.is_running():
-                asyncio.run_coroutine_threadsafe(
-                    self.tg.send(f"🛑 <b>تنبيه IBKR</b>\n<code>{msg}</code>"),
-                    self.tg.loop,
-                )
+        return False
 
     async def refresh_account_metrics(self) -> None:
         if not self.ib.isConnected():
@@ -535,9 +535,7 @@ class IrisUltraBot:
         try:
             while True:
                 if ENABLE_IB_CONNECT:
-                    ok = await self.connect_ib()
-                    if ok:
-                        await self.refresh_account_metrics()
+                    await self.connect_ib()
                 await asyncio.sleep(30)
         except Exception as exc:
             print(f"[BOT-LOOP-ERROR] {exc}", flush=True)
@@ -582,7 +580,6 @@ def telegram_webhook():
 
 def _start_bot_thread() -> None:
     try:
-        util.patchAsyncio()
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         loop.run_until_complete(bot.run())
